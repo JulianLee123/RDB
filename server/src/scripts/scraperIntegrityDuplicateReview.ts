@@ -1,0 +1,234 @@
+import dotenv from 'dotenv';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import mongoose from 'mongoose';
+import { mkdirSync } from 'fs';
+import { initializeConnections } from '../db/connections';
+import { Signal } from '../models/signal';
+import {
+  buildDuplicateAccessSignalGroupsFromRows,
+  DUPLICATE_ACCESS_SIGNAL_IDENTITY_FIELDS,
+  duplicateAccessSignalPipeline,
+  type DuplicateAccessSignalGroup,
+} from '../scrapers/integrityGate';
+import { assertScriptApplyAllowed, resolveSafeJsonReportOutputPath } from './scriptWriteGuards';
+import { sanitizeLogValue } from '../utils/logSanitizer';
+import { writeReportFileSync } from '../utils/reportFileWriter';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+dotenv.config({ path: path.resolve(__dirname, '../../.env'), quiet: true });
+
+export type ScraperIntegrityDuplicateReviewType = 'all' | 'access-signals';
+
+export interface ScraperIntegrityDuplicateReviewArgs {
+  type: ScraperIntegrityDuplicateReviewType;
+  limit: number;
+  output?: string;
+}
+
+export interface ScraperIntegrityDuplicateReviewReport {
+  generatedAt?: string;
+  environment?: string;
+  db?: string;
+  options?: ScraperIntegrityDuplicateReviewArgs;
+  mode: 'dry-run';
+  applyBlocked: true;
+  applyBlocker: string;
+  limit: number;
+  counts: {
+    duplicateAccessSignals: number;
+  };
+  groups: {
+    duplicateAccessSignals: DuplicateAccessSignalGroup[];
+  };
+  recommendedNextSteps: string[];
+}
+
+const APPLY_BLOCKER =
+  'This command is read-only. Review duplicate identities and design a targeted guarded merge/archive path before any write.';
+
+function valueAfterEquals(arg: string, flag: string): string | undefined {
+  return arg.startsWith(`${flag}=`) ? arg.slice(flag.length + 1) : undefined;
+}
+
+function consumeValue(
+  argv: string[],
+  index: number,
+  flag: string,
+): { value: string; nextIndex: number } {
+  const arg = argv[index];
+  const inline = valueAfterEquals(arg, flag);
+  const value = inline !== undefined ? inline : arg === flag ? argv[index + 1] : undefined;
+  if (value === undefined || value.trim() === '' || value.startsWith('--')) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return { value, nextIndex: inline !== undefined ? index : index + 1 };
+}
+
+function parsePositiveInteger(value: string, flag: string): number {
+  if (!/^[1-9]\d*$/.test(value)) {
+    throw new Error(`${flag} must be a positive integer`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`${flag} must be a positive integer`);
+  }
+  return parsed;
+}
+
+function parseType(value: string): ScraperIntegrityDuplicateReviewType {
+  if (value === 'all' || value === 'access-signals') {
+    return value;
+  }
+  throw new Error('--type must be one of all or access-signals');
+}
+
+export function parseScraperIntegrityDuplicateReviewArgs(
+  argv: string[],
+): ScraperIntegrityDuplicateReviewArgs {
+  const options: ScraperIntegrityDuplicateReviewArgs = {
+    type: 'all',
+    limit: 1000,
+  };
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--type' || arg.startsWith('--type=')) {
+      const { value: typeValue, nextIndex } = consumeValue(argv, index, '--type');
+      options.type = parseType(typeValue);
+      index = nextIndex;
+      continue;
+    }
+
+    if (arg === '--limit' || arg.startsWith('--limit=')) {
+      const { value: limitValue, nextIndex } = consumeValue(argv, index, '--limit');
+      options.limit = parsePositiveInteger(limitValue, '--limit');
+      index = nextIndex;
+      continue;
+    }
+
+    if (arg === '--output' || arg.startsWith('--output=')) {
+      const { value: outputValue, nextIndex } = consumeValue(argv, index, '--output');
+      options.output = resolveSafeJsonReportOutputPath(outputValue);
+      index = nextIndex;
+      continue;
+    }
+
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+
+  return options;
+}
+
+export function writeScraperIntegrityDuplicateReviewOutput(value: unknown, output?: string): void {
+  if (!output) return;
+  const resolvedOutput = resolveSafeJsonReportOutputPath(output);
+  mkdirSync(path.dirname(resolvedOutput), { recursive: true });
+  writeReportFileSync(resolvedOutput, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+export function buildScraperIntegrityDuplicateReviewReport(
+  input: {
+    duplicateAccessSignalGroups?: DuplicateAccessSignalGroup[];
+  },
+  metadata: {
+    generatedAt?: string;
+    environment?: string;
+    db?: string;
+    options?: ScraperIntegrityDuplicateReviewArgs;
+    limit: number;
+  },
+): ScraperIntegrityDuplicateReviewReport {
+  const duplicateAccessSignalGroups = (input.duplicateAccessSignalGroups || []).slice(
+    0,
+    metadata.limit,
+  );
+
+  return {
+    ...(metadata.generatedAt ? { generatedAt: metadata.generatedAt } : {}),
+    ...(metadata.environment ? { environment: metadata.environment } : {}),
+    ...(metadata.db ? { db: metadata.db } : {}),
+    ...(metadata.options ? { options: metadata.options } : {}),
+    mode: 'dry-run',
+    applyBlocked: true,
+    applyBlocker: APPLY_BLOCKER,
+    limit: metadata.limit,
+    counts: {
+      duplicateAccessSignals: duplicateAccessSignalGroups.length,
+    },
+    groups: {
+      duplicateAccessSignals: duplicateAccessSignalGroups,
+    },
+    recommendedNextSteps: [
+      'Use this artifact to review duplicate identity groups before designing a targeted repair.',
+      'Do not archive, merge, or relink access signals without an accepted guarded repair plan.',
+    ],
+  };
+}
+
+async function loadDuplicateAccessSignalReviewGroups(
+  limit: number,
+): Promise<DuplicateAccessSignalGroup[]> {
+  const groups: DuplicateAccessSignalGroup[] = [];
+
+  for (const field of DUPLICATE_ACCESS_SIGNAL_IDENTITY_FIELDS) {
+    const rows = await Signal.aggregate([
+      ...duplicateAccessSignalPipeline(field),
+      { $limit: Math.max(1, limit - groups.length) },
+    ]);
+
+    groups.push(
+      ...buildDuplicateAccessSignalGroupsFromRows(
+        rows.map((row: any) => ({
+          researchEntityId: row._id?.researchEntityId,
+          signalType: row._id?.signalType,
+          identityField: field,
+          identityValue: row._id?.identityValue,
+          signalIds: row.signalIds || [],
+        })),
+      ),
+    );
+    if (groups.length >= limit) return groups.slice(0, limit);
+  }
+
+  return groups;
+}
+
+async function main(): Promise<void> {
+  const options = parseScraperIntegrityDuplicateReviewArgs(process.argv.slice(2));
+  const guard = assertScriptApplyAllowed({
+    apply: false,
+    scriptName: 'scraperIntegrityDuplicateReview',
+    mongoUrl: process.env.MONGODBURL,
+  });
+
+  await initializeConnections();
+  const duplicateAccessSignalGroups = await loadDuplicateAccessSignalReviewGroups(options.limit);
+  const report = buildScraperIntegrityDuplicateReviewReport(
+    {
+      duplicateAccessSignalGroups,
+    },
+    {
+      generatedAt: new Date().toISOString(),
+      environment: guard.environment,
+      db: mongoose.connection.db?.databaseName || mongoose.connection.name || guard.dbLabel,
+      options,
+      limit: options.limit,
+    },
+  );
+
+  writeScraperIntegrityDuplicateReviewOutput(report, options.output);
+  console.log(JSON.stringify(report, null, 2));
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main()
+    .catch((error) => {
+      console.error('Failed to run scraper integrity duplicate review:', sanitizeLogValue(error));
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      await mongoose.disconnect();
+    });
+}
