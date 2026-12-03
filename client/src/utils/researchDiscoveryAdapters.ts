@@ -1,0 +1,735 @@
+import type { PathwaySearchHit } from '../types/pathway';
+import { undergradInvitationFromEntity, WELCOMES_UNDERGRADS_LABEL } from './undergradInvitation';
+import type { ResearchEntity } from '../types/researchEntity';
+import {
+  isGenericResearchHomeDescription,
+  normalizeResearchInlineText,
+  normalizeResearchMetadataLabels,
+} from './researchTextNormalization';
+import { getUniqueDepartmentLabels } from './departmentNames';
+import { MENTORS_UNDERGRADUATES_LABEL, researchEntityTitle } from './researchEntityCopy';
+import { safeHttpUrl } from './url';
+
+export interface EvidenceSourceRowData {
+  claim?: string;
+  sourceType?: string;
+  url?: string;
+  excerpt?: string;
+  observedDate?: string;
+  confidence?: number | string;
+}
+
+export interface ResearchIdentityInput {
+  id: string;
+  name: string;
+  title?: string;
+  departments?: string[];
+  affiliations?: string[];
+  netid?: string;
+  email?: string;
+  labName?: string;
+  labSlug?: string;
+  profileUrl?: string;
+  orcidUrl?: string;
+  sourceCount?: number;
+  matchLabel?: string;
+  sourceContext?: string;
+  evidence?: EvidenceSourceRowData[];
+}
+
+export type ResearchHomeContextState = 'complete' | 'sparse';
+
+export interface ResearchHomeContextInput {
+  shortDescription?: string | null;
+  fullDescription?: string | null;
+  cardDescription?: ResearchHomeContextSummary | null;
+  researchAreas?: Array<string | undefined | null>;
+  departments?: Array<string | undefined | null>;
+  sourceUrls?: Array<string | undefined | null>;
+  school?: string | null;
+}
+
+export interface ResearchHomeContextSummary {
+  text: string;
+  state: ResearchHomeContextState;
+  label: string;
+}
+
+export interface ResearchIdentityConfidence {
+  id: string;
+  name: string;
+  title?: string;
+  departments: string[];
+  affiliations: string[];
+  netid?: string;
+  labName?: string;
+  labSlug?: string;
+  profileUrl?: string;
+  orcidUrl?: string;
+  sourceCount: number;
+  identityLabel: 'Identity: Yale-confirmed' | 'Identity: unresolved';
+  matchLabel?: string;
+  ambiguityLabel?: 'Possible same-name ambiguity';
+  sourceContext?: string;
+  evidence: EvidenceSourceRowData[];
+}
+
+export interface ResearchCluster {
+  id: string;
+  label: string;
+  description: string;
+  contextState?: ResearchHomeContextState;
+  contextLabel?: string;
+  contextLine?: string;
+  entityCount: number;
+  pathwayCount: number;
+  peopleCount: number;
+  labels: string[];
+  metadataTags: string[];
+  wayInBadges?: string[];
+  entities: ResearchEntity[];
+  pathways: PathwaySearchHit[];
+  evidence: EvidenceSourceRowData[];
+}
+
+export interface GroupedResearchResults {
+  clusters: ResearchCluster[];
+  people: ResearchIdentityConfidence[];
+  pathways: PathwaySearchHit[];
+  interpretationChips: string[];
+}
+
+interface ClusterOptions {
+  pathways?: PathwaySearchHit[];
+}
+
+const titleizeValue = (value?: string): string =>
+  (value || '')
+    .toLowerCase()
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+
+export const getPathwayTypeLabel = (value?: string): string => {
+  const studentFacingLabel = getStudentFacingPathwayLabel(value);
+  if (studentFacingLabel !== 'Pathway') return studentFacingLabel;
+  return titleizeValue(value) || 'Pathway';
+};
+
+export const getStudentFacingPathwayLabel = (value?: string): string => {
+  switch (value) {
+    case 'POSTED_ROLE':
+      return 'Posted opening';
+    case 'EXPLORATORY_CONTACT':
+      return 'Exploratory outreach';
+    case 'VOLUNTEER_OUTREACH':
+      return 'Volunteer outreach';
+    case 'WORK_STUDY':
+      return 'Work-study';
+    case 'CENTER_INTERNSHIP':
+      return 'Center internship';
+    case 'RECURRING_PROGRAM':
+      return 'Recurring route';
+    case 'STRUCTURED_PROGRAM':
+      return 'Structured program';
+    case 'FACULTY_SUPERVISION':
+      return 'Faculty supervision';
+    case 'INTERNSHIP':
+      return 'Internship';
+    default:
+      return 'Pathway';
+  }
+};
+
+export const formatSourceLabel = (url?: string): string => {
+  if (!url) return 'Source';
+  const safe = safeHttpUrl(url);
+  if (!safe) return 'Source';
+  try {
+    return new URL(safe).hostname.replace(/^www\./, '');
+  } catch {
+    return 'Source';
+  }
+};
+
+export const getEvidenceStrengthLabel = (value?: string): string => {
+  switch (value) {
+    case 'DIRECT':
+    case 'SOURCE_BACKED':
+      return 'Direct evidence';
+    case 'STRONG':
+      return 'Strong evidence';
+    case 'MODERATE':
+      return 'Moderate evidence';
+    case 'WEAK':
+      return 'Early signal';
+    default:
+      return titleizeValue(value) || 'Evidence available';
+  }
+};
+
+export const getEvidenceSignalLabel = (value?: string): string => {
+  switch (value) {
+    case 'POSTED_OPENING':
+      return 'Posted opening';
+    case 'PAST_UNDERGRADS':
+      return 'Past undergraduate participation';
+    case 'CURRENT_UNDERGRADS':
+      return 'Current undergraduate participation';
+    case 'FACULTY_SUPERVISION':
+      return 'Faculty supervision evidence';
+    case 'CREDIT_FORMALIZATION_POSSIBLE':
+      return 'Credit may be possible later';
+    default:
+      return titleizeValue(value) || 'Source evidence';
+  }
+};
+
+const STOPWORDS = new Set([
+  'a',
+  'an',
+  'and',
+  'are',
+  'for',
+  'from',
+  'in',
+  'of',
+  'on',
+  'or',
+  'the',
+  'to',
+  'with',
+]);
+
+const uniq = (values: Array<string | undefined | null>): string[] =>
+  Array.from(new Set(values.map((value) => (value || '').trim()).filter(Boolean)));
+
+const resolveEntitySchool = (entity: {
+  school?: string | null;
+  schools?: Array<string | undefined | null> | null;
+}): string => {
+  const scalar = (entity.school || '').trim();
+  if (scalar) return scalar;
+  return (entity.schools || []).map((value) => (value || '').trim()).find(Boolean) || '';
+};
+
+const normalizeContextText = (value?: string | null): string => normalizeResearchInlineText(value);
+
+const meaningfulMetadata = (values: Array<string | undefined | null>): string[] =>
+  normalizeResearchMetadataLabels(values);
+
+const formatReadableList = (values: string[]): string => {
+  if (values.length <= 1) return values[0] || '';
+  if (values.length === 2) return `${values[0]} and ${values[1]}`;
+  return `${values.slice(0, -1).join(', ')}, and ${values[values.length - 1]}`;
+};
+
+const buildCompleteContextSummary = (
+  description?: string | null,
+  label: string = 'Research description',
+): ResearchHomeContextSummary | undefined => {
+  const text = normalizeContextText(description);
+  if (!text || isGenericResearchHomeDescription(text)) return undefined;
+  return {
+    text,
+    state: 'complete',
+    label,
+  };
+};
+
+const hasUsefulFullDescription = (input: ResearchHomeContextInput): boolean => {
+  const fullText = normalizeContextText(input.fullDescription);
+  return Boolean(fullText && !isGenericResearchHomeDescription(fullText));
+};
+
+const isWeakShortDescription = (value?: string | null): boolean => {
+  const text = normalizeContextText(value);
+  const wordCount = text.split(/\s+/).filter(Boolean).length;
+  return (
+    wordCount < 10 &&
+    (/^my lab (?:focuses|studies|investigates|examines|works) (?:on|in|with)\b/i.test(text) ||
+      /^our lab (?:focuses|studies|investigates|examines|works) (?:on|in|with)\b/i.test(text))
+  );
+};
+
+const selectResearchDescriptionSummary = (
+  input: ResearchHomeContextInput,
+): ResearchHomeContextSummary | undefined => {
+  const fullIsUseful = hasUsefulFullDescription(input);
+  if (fullIsUseful) {
+    const shortSummary = isWeakShortDescription(input.shortDescription)
+      ? undefined
+      : buildCompleteContextSummary(input.shortDescription);
+    if (shortSummary) return shortSummary;
+    return buildCompleteContextSummary(input.fullDescription);
+  }
+
+  return isWeakShortDescription(input.shortDescription)
+    ? undefined
+    : buildCompleteContextSummary(input.shortDescription);
+};
+
+export const buildResearchHomeContextSummary = (
+  input: ResearchHomeContextInput = {},
+): ResearchHomeContextSummary => {
+  if (input.cardDescription) return input.cardDescription;
+
+  const descriptionSummary = selectResearchDescriptionSummary(input);
+
+  if (descriptionSummary) return descriptionSummary;
+
+  const homeMetadata = uniq([...(input.departments || []), input.school]);
+  const hasSourceLinks = (input.sourceUrls || []).some(Boolean);
+  if (homeMetadata.length > 0) {
+    return {
+      text: hasSourceLinks
+        ? `Limited public description. Open the profile to review source links and ${formatReadableList(homeMetadata)} context.`
+        : `Limited public description. Use the ${formatReadableList(homeMetadata)} context while this profile is reviewed.`,
+      state: 'sparse',
+      label: 'Summary limited',
+    };
+  }
+
+  return {
+    text: hasSourceLinks
+      ? 'Limited public description. Open the profile to review source links before deciding fit.'
+      : 'Limited public description. This profile needs source review before fit can be assessed.',
+    state: 'sparse',
+    label: 'Summary limited',
+  };
+};
+
+const parseConfidence = (value?: number | string): number | undefined => {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return undefined;
+  const maybePercent = Number(normalized.replace('%', ''));
+  if (!Number.isNaN(maybePercent)) {
+    return maybePercent > 1 ? maybePercent / 100 : maybePercent;
+  }
+  if (['high', 'strong', 'very high', 'confident', 'source-backed'].includes(normalized))
+    return 0.9;
+  if (['medium', 'moderate', 'likely', 'moderately'].includes(normalized)) return 0.65;
+  if (['low', 'weak', 'uncertain', 'unresolved', 'possible', 'inferred'].includes(normalized))
+    return 0.35;
+  return undefined;
+};
+
+const parseProfileNetidFromEmail = (email: string | undefined): string | undefined => {
+  if (!email) return undefined;
+  const lower = email.toLowerCase().trim();
+  const match = lower.match(/(?:mailto:)?([^@+\s]+(?:\+[^@]*)?)@yale\.edu$/i);
+  if (!match) return undefined;
+  return match[1]?.split('+')[0];
+};
+
+const slugify = (value: string): string =>
+  value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '') || 'metadata';
+
+const kindLabel = (kind?: string): string => {
+  switch (kind) {
+    case 'lab':
+      return 'Labs';
+    case 'center':
+      return 'Centers';
+    case 'institute':
+      return 'Institutes';
+    case 'program':
+      return 'Programs';
+    case 'initiative':
+      return 'Initiatives';
+    case 'individual':
+    case 'solo':
+      return 'Faculty research';
+    default:
+      return 'Research profiles';
+  }
+};
+
+const entityDisplayName = (entity: ResearchEntity): string =>
+  entity.displayName || entity.name || 'Untitled research profile';
+
+const entityIds = (entities: ResearchEntity[]): Set<string> =>
+  new Set(entities.map((entity) => String(entity._id || entity.id || entity.slug)));
+
+const pathwaysForEntities = (
+  pathways: PathwaySearchHit[],
+  entities: ResearchEntity[],
+): PathwaySearchHit[] => {
+  const ids = entityIds(entities);
+  const slugs = new Set(entities.map((entity) => entity.slug).filter(Boolean));
+  return pathways.filter((pathway) => {
+    const entity = pathway.researchEntity;
+    return ids.has(String(entity?._id)) || slugs.has(entity?.slug || '');
+  });
+};
+
+/**
+ * The browse card's fallback, for the surface where `pathways` is absent.
+ *
+ * The browse response from `/api/research/search` carries no `pathways` and no
+ * `wayInBadges` field, so on `/research` the signals were always empty and the
+ * block that renders them was never entered: 0 of 24 cards, measured. The same
+ * response does carry the underlying evidence, just in the entity shape, so the
+ * derivation is possible without a server change or a reindex. See #3555.
+ *
+ * `Contact route` is deliberately absent: the browse payload carries no contact
+ * field, so it cannot be derived here honestly. It stays a detail-surface badge.
+ */
+export const buildWayInBadgesFromEntity = (entity: ResearchEntity | undefined): string[] => {
+  if (!entity) return [];
+
+  const badges: string[] = [];
+  const invitation = undergradInvitationFromEntity(entity);
+  if (invitation) badges.push(invitation.label);
+  else if (entity.welcomesUndergrads === true) badges.push(WELCOMES_UNDERGRADS_LABEL);
+  // The badge reads the served flag rather than re-deriving it here, so it
+  // cannot disagree with the `hostsUndergrads` browse filter or saved plans,
+  // which read the same server predicate (#3593).
+  if (entity.hasUndergradHostingEvidence === true) badges.push('Undergrad evidence');
+  if (entity.undergradListEvidence?.some((entry) => entry?.signal === 'mentors')) {
+    badges.push(MENTORS_UNDERGRADUATES_LABEL);
+  }
+
+  return badges;
+};
+
+const CONTEXT_LINE_PART_LIMIT = 3;
+const CONTEXT_LINE_SEPARATOR = ' · ';
+
+export const buildResearchHomeContextLine = (entity: ResearchEntity | undefined): string => {
+  if (!entity) return '';
+  return uniq([...getUniqueDepartmentLabels(entity.departments), resolveEntitySchool(entity)])
+    .slice(0, CONTEXT_LINE_PART_LIMIT)
+    .join(CONTEXT_LINE_SEPARATOR);
+};
+
+const schoolLabelKey = (value?: string | null): string =>
+  (value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+const contextLineNamesSchool = (contextLine: string, schoolKey: string): boolean =>
+  contextLine.split('·').some((part) => schoolLabelKey(part) === schoolKey);
+
+const contextLineKeepingSchool = (entity: ResearchEntity, school: string): string => {
+  const departments = getUniqueDepartmentLabels(entity.departments).filter(
+    (department) => schoolLabelKey(department) !== schoolLabelKey(school),
+  );
+  return [...departments.slice(0, CONTEXT_LINE_PART_LIMIT - 1), school].join(
+    CONTEXT_LINE_SEPARATOR,
+  );
+};
+
+export const alsoInSchoolLabel = (school: string): string => `Also in ${school}`;
+
+export interface SchoolFilterCardContext {
+  contextLine: string;
+  alsoInSchool: string;
+}
+
+/**
+ * Under an active School filter a row matches through any value of `schools`, so a
+ * card whose primary school differs must still say how it belongs to the selected
+ * one (#5179).
+ */
+export const schoolFilterCardContext = (
+  entity: ResearchEntity | undefined,
+  filteredSchool: string | undefined,
+  contextLine: string,
+): SchoolFilterCardContext => {
+  const unchanged = { contextLine, alsoInSchool: '' };
+  const school = (filteredSchool || '').trim();
+  const schoolKey = schoolLabelKey(school);
+  if (!entity || !schoolKey || contextLineNamesSchool(contextLine, schoolKey)) return unchanged;
+
+  const primarySchool = resolveEntitySchool(entity);
+  if (schoolLabelKey(primarySchool) === schoolKey) {
+    return { contextLine: contextLineKeepingSchool(entity, primarySchool), alsoInSchool: '' };
+  }
+
+  const holdsSecondaryAppointment = (entity.schools || []).some(
+    (value) => schoolLabelKey(value) === schoolKey,
+  );
+  return holdsSecondaryAppointment
+    ? { contextLine, alsoInSchool: alsoInSchoolLabel(school) }
+    : unchanged;
+};
+
+const normalizeDisplayKeyPart = (value?: string): string =>
+  (value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+const pathwayDisplayKey = (pathway: PathwaySearchHit): string => {
+  const entity = pathway.researchEntity;
+  const entityKey =
+    entity?.displayName || entity?.name
+      ? entity.displayName || entity.name
+      : entity?.slug || entity?._id || entity?.displayName || entity?.name || 'unknown-entity';
+  const sourceKey =
+    pathway.contactRoute?.url ||
+    pathway.sourceUrls?.[0] ||
+    pathway.evidence?.find((entry) => entry.sourceUrl)?.sourceUrl;
+  const opportunityKey = sourceKey || pathway.studentFacingLabel || pathway._id;
+
+  return [entityKey, pathway.pathwayType || 'pathway', opportunityKey]
+    .map(normalizeDisplayKeyPart)
+    .join('|');
+};
+
+export const dedupePathwayDisplayHits = (pathways: PathwaySearchHit[]): PathwaySearchHit[] => {
+  const seen = new Set<string>();
+  const displayHits: PathwaySearchHit[] = [];
+
+  for (const pathway of pathways) {
+    const key = pathwayDisplayKey(pathway);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    displayHits.push(pathway);
+  }
+
+  return displayHits;
+};
+
+const isPathwayResultRelevant = (pathway: PathwaySearchHit): boolean => {
+  const evidenceConfidence = parseConfidence(
+    pathway.evidence
+      ?.map((entry) => parseConfidence(entry.confidenceScore))
+      .find((value) => value !== undefined),
+  );
+  const directConfidence = parseConfidence(pathway.confidence);
+  const strongest = Math.max(evidenceConfidence ?? -1, directConfidence ?? -1);
+  if (pathway.evidenceStrength === 'SOURCE_BACKED') {
+    return strongest < 0 || strongest >= 0.35;
+  }
+
+  if (strongest < 0) {
+    return (pathway.evidence?.length || 0) > 0 || (pathway.sourceUrls?.length || 0) > 0;
+  }
+
+  return strongest >= 0.35;
+};
+
+const hasPersonContextForDiscovery = (entity: ResearchEntity): boolean =>
+  (entity.contactRole || '').trim().length > 0 ||
+  (entity.contactEmail || '').trim().length > 0 ||
+  (entity.sourceUrls || []).length > 0 ||
+  (entity.departments || []).length > 0;
+
+const buildProfileDiscoveryClusters = (
+  entities: ResearchEntity[],
+  options: ClusterOptions = {},
+): ResearchCluster[] =>
+  entities.map((entity) => {
+    const displayName = entityDisplayName(entity);
+    const title = researchEntityTitle(entity);
+    const contextSummary = buildResearchHomeContextSummary({
+      shortDescription: entity.shortDescription,
+      fullDescription: entity.fullDescription,
+      cardDescription: entity.cardDescription,
+      researchAreas: entity.researchAreas,
+      departments: entity.departments,
+      sourceUrls: entity.sourceUrls,
+      school: resolveEntitySchool(entity),
+    });
+    const researchAreaLabels = meaningfulMetadata(entity.researchAreas || []);
+    const pathways = pathwaysForEntities(options.pathways || [], [entity]);
+
+    return {
+      id: entity.slug || entity.id || entity._id || slugify(displayName),
+      label: title,
+      description: contextSummary.text,
+      contextState: contextSummary.state,
+      contextLabel: contextSummary.label,
+      contextLine: buildResearchHomeContextLine(entity),
+      entityCount: 1,
+      pathwayCount: pathways.length,
+      peopleCount: hasPersonContextForDiscovery(entity) ? 1 : 0,
+      labels: researchAreaLabels,
+      metadataTags: uniq([
+        ...(entity.studentVisibilityTier === 'limited_but_safe' ? ['Limited profile'] : []),
+        ...getUniqueDepartmentLabels(entity.departments).slice(0, 2),
+      ]).slice(0, 5),
+      wayInBadges: buildWayInBadgesFromEntity(entity),
+      entities: [entity],
+      pathways,
+      evidence: [
+        {
+          sourceType: entity.sourceUrls?.length ? 'Yale source' : 'Research search match',
+          url: entity.sourceUrls?.[0],
+        },
+      ],
+    };
+  });
+
+const normalizeName = (name: string): string => name.trim().toLowerCase().replace(/\s+/g, ' ');
+
+const identityDifferenceKey = (identity: ResearchIdentityInput): string =>
+  [
+    identity.netid || '',
+    identity.title || '',
+    ...(identity.departments || []),
+    ...(identity.affiliations || []),
+    identity.profileUrl || '',
+    identity.orcidUrl || '',
+    identity.sourceContext || '',
+  ]
+    .join('|')
+    .toLowerCase();
+
+export function buildIdentityConfidenceRecords(
+  inputs: ResearchIdentityInput[],
+): ResearchIdentityConfidence[] {
+  const visibleInputs = inputs.filter((input) => input.name.trim().length > 0);
+  const byName = new Map<string, ResearchIdentityInput[]>();
+  for (const input of visibleInputs) {
+    const key = normalizeName(input.name);
+    byName.set(key, [...(byName.get(key) || []), input]);
+  }
+
+  return visibleInputs.map((input) => {
+    const sameName = byName.get(normalizeName(input.name)) || [];
+    const hasMeaningfulAmbiguity =
+      sameName.length > 1 && new Set(sameName.map((item) => identityDifferenceKey(item))).size > 1;
+    const evidence = input.evidence || [
+      {
+        claim: input.sourceContext
+          ? `Identity appears in ${input.sourceContext}.`
+          : 'Identity is derived from available y/labs metadata.',
+        sourceType: input.netid ? 'Yale profile metadata' : 'Research metadata',
+        confidence: input.netid ? 'high' : 'unresolved',
+      },
+    ];
+
+    return {
+      id: input.id,
+      name: input.name,
+      title: input.title,
+      departments: input.departments || [],
+      affiliations: input.affiliations || [],
+      netid: input.netid,
+      labName: input.labName,
+      labSlug: input.labSlug,
+      profileUrl: input.profileUrl,
+      orcidUrl: input.orcidUrl,
+      sourceCount: input.sourceCount ?? Math.max(1, evidence.length),
+      identityLabel: input.netid ? 'Identity: Yale-confirmed' : 'Identity: unresolved',
+      matchLabel: input.matchLabel,
+      ambiguityLabel: hasMeaningfulAmbiguity ? 'Possible same-name ambiguity' : undefined,
+      sourceContext: input.sourceContext,
+      evidence,
+    };
+  });
+}
+
+const identitiesFromResearchEntities = (
+  researchEntities: ResearchEntity[],
+): ResearchIdentityConfidence[] => {
+  const byPerson = new Map<string, ResearchIdentityInput>();
+
+  const mergeIdentityInput = (input: ResearchIdentityInput) => {
+    const key = input.netid
+      ? `netid:${input.netid.toLowerCase()}`
+      : input.email
+        ? `email:${input.email.toLowerCase()}`
+        : `input:${input.id}`;
+    const existing = byPerson.get(key);
+    if (!existing) {
+      byPerson.set(key, input);
+      return;
+    }
+
+    byPerson.set(key, {
+      ...existing,
+      title: existing.title || input.title,
+      departments: uniq([...(existing.departments || []), ...(input.departments || [])]),
+      affiliations: uniq([...(existing.affiliations || []), ...(input.affiliations || [])]),
+      labName: existing.labName || input.labName,
+      labSlug: existing.labSlug || input.labSlug,
+      profileUrl: existing.profileUrl || input.profileUrl,
+      orcidUrl: existing.orcidUrl || input.orcidUrl,
+      sourceCount: Math.max(
+        existing.sourceCount || 0,
+        input.sourceCount || 0,
+        (existing.evidence || []).length + (input.evidence || []).length,
+      ),
+      sourceContext: uniq([existing.sourceContext, input.sourceContext]).join(', '),
+      evidence: [...(existing.evidence || []), ...(input.evidence || [])],
+    });
+  };
+
+  researchEntities
+    .filter((entity) => {
+      const hasName = (entity.contactName || '').trim().length > 0;
+      return hasName && hasPersonContextForDiscovery(entity);
+    })
+    .map((entity) => {
+      const netid = parseProfileNetidFromEmail(entity.contactEmail);
+      return {
+        id: `${entity._id || entity.slug}-${entity.contactName}`,
+        name: entity.contactName || 'Unknown researcher',
+        title: entity.contactRole || undefined,
+        departments: entity.departments || [],
+        affiliations: uniq([resolveEntitySchool(entity), kindLabel(entity.kind)]),
+        netid,
+        email: entity.contactEmail || undefined,
+        labName: entityDisplayName(entity),
+        labSlug: entity.slug,
+        sourceCount: (entity.sourceUrls || []).length || 1,
+        matchLabel: 'Research profile match: metadata',
+        sourceContext: entityDisplayName(entity),
+        evidence: [
+          {
+            claim: `${entity.contactName} is listed as the contact for ${entityDisplayName(entity)}.`,
+            sourceType: 'Research profile metadata',
+            url: entity.sourceUrls?.[0],
+            confidence: 'unresolved identity',
+          },
+        ],
+      };
+    })
+    .forEach(mergeIdentityInput);
+
+  return buildIdentityConfidenceRecords(Array.from(byPerson.values()));
+};
+
+export function parseQueryInterpretationChips(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return ['Query: all of y/labs'];
+  const terms = trimmed
+    .split(/[^A-Za-z0-9]+/)
+    .map((term) => term.trim())
+    .filter((term) => term.length > 1 && !STOPWORDS.has(term.toLowerCase()))
+    .slice(0, 4);
+
+  return [`Query: ${trimmed}`, ...terms.map((term) => `Topic term: ${term}`)];
+}
+
+export function buildGroupedSearchResults({
+  query,
+  researchEntities,
+  pathways,
+}: {
+  query: string;
+  researchEntities: ResearchEntity[];
+  pathways: PathwaySearchHit[];
+}): GroupedResearchResults {
+  const relevantPathways = pathways.filter(isPathwayResultRelevant);
+  const people = identitiesFromResearchEntities(researchEntities);
+
+  return {
+    clusters: buildProfileDiscoveryClusters(researchEntities, { pathways: relevantPathways }),
+    people: people.filter(
+      (person) =>
+        person.identityLabel === 'Identity: Yale-confirmed' ||
+        person.sourceCount > 1 ||
+        person.departments.length > 0,
+    ),
+    pathways: relevantPathways,
+    interpretationChips: parseQueryInterpretationChips(query),
+  };
+}

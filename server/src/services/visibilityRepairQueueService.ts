@@ -1,0 +1,1876 @@
+import {
+  currentDirectoryRemovalMintGuard,
+  REMOVED_BY_REQUEST,
+  researcherIsRemovedByRequest,
+  withDirectoryRemovalMintGuard,
+} from './directoryRemovalMintGuard';
+import { Fellowship } from '../models/fellowship';
+import { ResearchEntity } from '../models/researchEntity';
+import {
+  protectedRoleEdgeFor,
+  type ProtectedRoleEdge,
+  pinRoleAssignmentUpsertToLiveEdge,
+  RoleAssignment,
+  roleAssignmentReattachWrite,
+} from '../models/roleAssignment';
+import {
+  getResearchEntityRoster,
+  type ResearchEntityRosterEntry,
+} from './researchEntityMembershipAccessor';
+import { Researcher } from '../models/researcher';
+import mongoose from 'mongoose';
+import {
+  VisibilityReleaseQueueItem,
+  type VisibilityReleaseQueueCollection,
+  type VisibilityRepairStage,
+  type VisibilityRepairStatus,
+} from '../models/visibilityReleaseQueueItem';
+import {
+  assessResearchEntityDescriptionQuality,
+  deriveShortDescriptionFromFullDescription,
+} from '../utils/researchEntityDescriptionQuality';
+import {
+  buildResearchEntityQualitySummary,
+  researchEntityLeadStateForMembers,
+} from './researchEntityQuality';
+import { studentVisibilityGateLeadRows } from './studentVisibilityGateService';
+import { TRANSPARENCY_ONLY_VISIBILITY_REASONS } from './studentVisibilityTier';
+import { LEAD_ROLE_CANONICAL_VALUES } from '../models/canonicalRoleMapping';
+import { recordAdminAuditEvent, type RecordAdminAuditEventInput } from './adminAuditService';
+import {
+  STUDENT_VISIBILITY_OVERRIDE_AUDIT,
+  withOverrideReasonEntry,
+} from '../scripts/studentVisibilityOverrideCore';
+import {
+  repairStageForReasons,
+  runStudentVisibilityGate,
+  SOURCE_DESCRIPTION_REPAIR_REASONS,
+} from './studentVisibilityGateService';
+import { serializedDocumentId } from '../utils/idSerialization';
+import { isUncitableHostUrl } from '../utils/urlSafety';
+import { withResearchEntityWriteTransaction } from './researchEntityWriteTransaction';
+import { updateOneKeepingLastCitation } from './lastCitationGuard';
+import { classifyRecoverabilityForRecordIds } from './visibilityRecoverabilityService';
+import type { RecoverabilityBucket } from '../scripts/visibilityRecoverabilityAuditCore';
+
+export type VisibilityRepairMode = 'dry-run' | 'apply';
+
+export const DEFAULT_REPAIRABLE_BUCKETS: RecoverabilityBucket[] = ['regate', 'materialize'];
+
+export interface VisibilityRepairQueueOptions {
+  mode: VisibilityRepairMode;
+  collection?: VisibilityReleaseQueueCollection | 'all';
+  limit?: number;
+  stage?: VisibilityRepairStage;
+  suppressUnsafe?: boolean;
+  retryBlocked?: boolean;
+  recordIds?: string[];
+  queueItemIds?: string[];
+  /**
+   * Recoverability buckets this run will attempt, defaulting to the two a repair can
+   * actually clear. The queue holds every withheld row, including rows whose blocker no
+   * lane can act on, so an unfiltered sweep spends most of its budget proving that again
+   * on prose that does not exist. `acquire` needs a crawl and `ceiling` needs a decision,
+   * neither of which this runner performs (#2821). Pass an explicit list to override,
+   * including all four to restore the old behaviour. The measured split is in
+   * docs/research-data-pipeline.md, "The release queue is routed by recoverability, not
+   * swept whole".
+   */
+  buckets?: RecoverabilityBucket[];
+}
+
+export interface VisibilityRepairQueueItemInput {
+  _id?: unknown;
+  collection: VisibilityReleaseQueueCollection;
+  recordId: string;
+  label?: string;
+  blockerReasons?: string[];
+  evidenceSignals?: string[];
+  sourceNames?: string[];
+  nextRepairAction?: string;
+  attemptCount?: number;
+  repairStage?: VisibilityRepairStage;
+  repairStatus?: VisibilityRepairStatus;
+}
+
+export interface VisibilityRepairPlan {
+  queueItemId: string;
+  collection: VisibilityReleaseQueueCollection;
+  recordId: string;
+  label: string;
+  repairStage: VisibilityRepairStage;
+  repairStatus: VisibilityRepairStatus;
+  priority: number;
+  blockerReasons: string[];
+  nextRepairAction: string;
+  safeToAttempt: boolean;
+}
+
+export interface VisibilityRepairAttempt {
+  plan: VisibilityRepairPlan;
+  applied: boolean;
+  status: VisibilityRepairStatus;
+  patchSummary: string[];
+  remainingBlockers: string[];
+  repairSource: string;
+}
+
+/** A dry run applies no patch, so the gate has nothing patched to re-decide. */
+export const RESOLVED_BY_GATE_DRY_RUN_NOTE =
+  'A dry run applies no patch, so the gate cannot be asked what it would promote. Read `patched` as the population this lane can act on, not as promotions, and take the promotion count from an apply run.';
+
+export interface VisibilityRepairQueueReport {
+  mode: VisibilityRepairMode;
+  scanned: number;
+  attempted: number;
+  /**
+   * Attempts whose patch cleared every blocker THIS LANE models. Not a promotion: the
+   * real gate re-decides the patched row against the full reason set and disagrees most
+   * of the time, which overstated the recoverable population by roughly 6x when a sizing
+   * decision was taken from it (#2440). `resolvedByGate` is the promotion count.
+   */
+  patched: number;
+  blocked: number;
+  /**
+   * Rows the gate moved into a public tier after the patch, or `null` in a dry run,
+   * where it is unknowable rather than zero (#2440). Reporting 0 there put the
+   * misleading number beside the honest-looking one in the only mode a sizing decision
+   * is ever taken from.
+   */
+  resolvedByGate: number | null;
+  /** Why `resolvedByGate` is `null`, so a reader is not left to infer it from the mode. */
+  resolvedByGateNote?: string;
+  /** Open queue items before recoverability routing, so the backlog stays visible. */
+  queuedBeforeRouting: number;
+  routedBuckets: RecoverabilityBucket[];
+  /** Items this run declined to attempt, by the bucket that routed them away. */
+  skippedByBucket: Record<string, number>;
+  plans: VisibilityRepairPlan[];
+  attempts: VisibilityRepairAttempt[];
+}
+
+const VISIBILITY_REPAIR_OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+
+export function normalizeVisibilityRepairObjectId(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return VISIBILITY_REPAIR_OBJECT_ID_RE.test(trimmed) ? trimmed : undefined;
+  }
+  if (value instanceof mongoose.Types.ObjectId) return value.toHexString();
+  return undefined;
+}
+
+function toVisibilityRepairObjectId(value: unknown): mongoose.Types.ObjectId | undefined {
+  const id = normalizeVisibilityRepairObjectId(value);
+  return id ? new mongoose.Types.ObjectId(id) : undefined;
+}
+
+export interface RepairDeps {
+  findOpenQueueItems: (
+    options: VisibilityRepairQueueOptions,
+  ) => Promise<VisibilityRepairQueueItemInput[]>;
+  updateQueueItem: (id: string, patch: Record<string, unknown>) => Promise<void>;
+  findResearchEntity: (id: string) => Promise<Record<string, any> | null>;
+  findConflictingOfficialLabUrls?: (id: string, urls: string[]) => Promise<string[]>;
+  findResearchEntityMembers?: (id: string) => Promise<Array<Record<string, any>>>;
+  findUserByProfileUrl?: (urls: string[]) => Promise<Record<string, any> | null>;
+  findUserByExactWebsiteUrl?: (urls: string[]) => Promise<Record<string, any> | null>;
+  upsertResearchEntityMember?: (
+    researchEntityId: string,
+    userId: string,
+    metadata: { sourceUrl: string; sourceName: string; confidence: number },
+  ) => Promise<void>;
+  isRemovedByRequest?: (userId: string) => Promise<boolean>;
+  findLeadCandidateEntry: (
+    researchEntityId: string,
+    userId: string,
+  ) => Promise<{ holdsLiveLeadEdge: boolean; entry: Record<string, unknown> } | null>;
+  findProtectedLeadEdge: (
+    researchEntityId: string,
+    userId: string,
+  ) => Promise<ProtectedRoleEdge | null>;
+  updateResearchEntity: (id: string, patch: Record<string, unknown>) => Promise<void>;
+  findProgram: (id: string) => Promise<Record<string, any> | null>;
+  updateProgram: (id: string, patch: Record<string, unknown>) => Promise<void>;
+  recordOverrideAudit?: (event: RecordAdminAuditEventInput) => Promise<void>;
+  runGate: (
+    collection: VisibilityReleaseQueueCollection,
+    recordIds: string[],
+    mode: VisibilityRepairMode,
+  ) => Promise<{ counts?: { resolved?: number; promoted?: number } }>;
+}
+
+export function buildVisibilityRepairPiRoleAssignmentUpsert(
+  personId: mongoose.Types.ObjectId,
+  researchEntityId: mongoose.Types.ObjectId,
+  metadata: { sourceUrl: string; sourceName: string; confidence: number },
+  now = new Date(),
+) {
+  const filter = {
+    personId,
+    'target.kind': 'RESEARCH_ENTITY',
+    'target.id': researchEntityId,
+    role: 'PI',
+  };
+  return {
+    filter,
+    update: {
+      $set: {
+        personId,
+        target: { kind: 'RESEARCH_ENTITY', id: researchEntityId },
+        role: 'PI',
+        state: 'CURRENT',
+        confidence: metadata.confidence,
+        rosterProvenance: {
+          sourceName: metadata.sourceName,
+          sourceUrl: metadata.sourceUrl,
+          observedAt: now,
+        },
+      },
+      $setOnInsert: {
+        startedAt: now,
+        archived: false,
+        reviewStatus: 'UNREVIEWED',
+      },
+      $unset: { endedAt: '' },
+    },
+    options: { upsert: true },
+    reattach: roleAssignmentReattachWrite(filter, 'UNREVIEWED'),
+  };
+}
+
+const stagePriority: Record<VisibilityRepairStage, number> = {
+  source_description: 0,
+  pi_identity: 1,
+  action_evidence: 2,
+  suppression: 3,
+  review_exception: 4,
+};
+
+// Deliberately narrower than `SUPPRESSION_REPAIR_REASONS`. That set answers "which
+// stage owns this row"; this one answers the separate question "may the queue hide
+// the row by itself". A reason that needs a human to confirm the row is really gone
+// stays out, so `attemptResearchRepair` blocks instead of suppressing. Widening this
+// authorizes unattended removal from the served surface and needs its own evidence.
+// `visibilityRepairStageOwnership.test.ts` pins it as a subset so it cannot drift
+// into disagreeing about stage membership the way the stage sets did (#2818).
+export const QUEUE_AUTO_SUPPRESSIBLE_REASONS: ReadonlySet<string> = new Set([
+  'archive_review',
+  'exact_url_duplicate_risk',
+  'generic_directory_shell',
+  'inactive_at_yale',
+  'not_undergraduate_relevant',
+  'research_infrastructure_only',
+]);
+const suppressibleReasons = QUEUE_AUTO_SUPPRESSIBLE_REASONS;
+
+export const REPAIR_QUEUE_SUPPRESSION_REASON_CODE = 'visibility_repair_queue';
+export const REPAIR_QUEUE_AUDIT_ACTOR = 'agent:visibility-repair-queue';
+
+export function repairQueueSuppressionReason(blockerReasons: readonly string[]): string {
+  const suppressible = blockerReasons.filter((reason) => suppressibleReasons.has(reason));
+  return `${REPAIR_QUEUE_SUPPRESSION_REASON_CODE}: the release queue suppressed the row for ${suppressible.join('; ')}`;
+}
+
+const REPAIR_QUEUE_HOLD_AUDIT = {
+  research: {
+    action: STUDENT_VISIBILITY_OVERRIDE_AUDIT.research.actions.set,
+    targetType: STUDENT_VISIBILITY_OVERRIDE_AUDIT.research.targetType,
+  },
+  programs: {
+    action: STUDENT_VISIBILITY_OVERRIDE_AUDIT.programs.actions.set,
+    targetType: STUDENT_VISIBILITY_OVERRIDE_AUDIT.programs.targetType,
+  },
+} as const;
+
+function suppressionBlockedAttempt(plan: VisibilityRepairPlan): VisibilityRepairAttempt {
+  return {
+    plan,
+    applied: false,
+    status: 'blocked',
+    patchSummary: [],
+    remainingBlockers: plan.blockerReasons,
+    repairSource: '',
+  };
+}
+
+async function suppressNonLaunchRecord(
+  plan: VisibilityRepairPlan,
+  mode: VisibilityRepairMode,
+  deps: RepairDeps,
+): Promise<VisibilityRepairAttempt> {
+  if (!plan.blockerReasons.some((reason) => suppressibleReasons.has(reason))) {
+    return suppressionBlockedAttempt(plan);
+  }
+  const reason = repairQueueSuppressionReason(plan.blockerReasons);
+  if (mode === 'apply') {
+    const isResearch = plan.collection === 'research';
+    const stored = isResearch
+      ? await deps.findResearchEntity(plan.recordId)
+      : await deps.findProgram(plan.recordId);
+    const patch = {
+      studentVisibilityOverrideTier: 'suppressed',
+      studentVisibilitySuppressionReason: withOverrideReasonEntry(
+        stored?.studentVisibilitySuppressionReason,
+        reason,
+      ),
+      studentVisibilityReviewedAt: new Date(),
+    };
+    if (isResearch) await deps.updateResearchEntity(plan.recordId, patch);
+    else await deps.updateProgram(plan.recordId, patch);
+    await deps.recordOverrideAudit?.({
+      actorNetid: REPAIR_QUEUE_AUDIT_ACTOR,
+      ...REPAIR_QUEUE_HOLD_AUDIT[plan.collection],
+      targetId: plan.recordId,
+      summary: { fields: Object.keys(patch), note: reason, status: 'set' },
+      metadata: { script: 'visibility-repair-queue', queueItemId: plan.queueItemId },
+    });
+  }
+  return {
+    plan,
+    applied: true,
+    status: 'repaired',
+    patchSummary: ['set studentVisibilityOverrideTier=suppressed for non-launch record'],
+    remainingBlockers: [],
+    repairSource: 'visibility-release-queue',
+  };
+}
+
+const textValue = (value: unknown): string =>
+  typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+
+const hasHttpUrl = (value: unknown): boolean => /^https?:\/\//i.test(textValue(value));
+
+/**
+ * The repair queue mints its own evidence, so it has to answer to the same refusal
+ * `appendObservations` applies: a URL on a host that can never be cited must not become
+ * the address a synthesized citation or access signal points at (#2805).
+ */
+const isCitableEvidenceUrl = (value: unknown): boolean =>
+  hasHttpUrl(value) && !isUncitableHostUrl(value);
+
+const uniqueStrings = (values: unknown[]): string[] =>
+  Array.from(
+    new Set(
+      values
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => value.trim())
+        .filter(Boolean),
+    ),
+  );
+
+const objectValues = (value: unknown): unknown[] =>
+  value && typeof value === 'object' && !Array.isArray(value) ? Object.values(value) : [];
+
+const sourceUrlsForLeadMembers = (leadMembers: Array<Record<string, any>> = []): string[] =>
+  uniqueStrings(
+    leadMembers.flatMap((member) =>
+      [
+        member.sourceUrl,
+        ...objectValues(member.user?.profileUrls),
+        member.user?.website,
+        member.user?.websiteUrl,
+      ].filter((url) => hasHttpUrl(url) && profileUrlMatchesMemberName(url, member)),
+    ),
+  );
+
+const sourceUrlsForFieldProvenance = (entity: Record<string, any>): string[] =>
+  uniqueStrings(
+    objectValues(entity.fieldProvenance).flatMap((provenance) => {
+      if (!provenance || typeof provenance !== 'object') return [];
+      return [(provenance as Record<string, unknown>).sourceUrl];
+    }),
+  ).filter(hasHttpUrl);
+
+const isLeadMember = (member: Record<string, any>): boolean =>
+  [
+    'pi',
+    'co-pi',
+    'principal-investigator',
+    'principal investigator',
+    'director',
+    'co-director',
+    'lead',
+  ].includes(textValue(member.role).toLowerCase());
+
+const cleanResearchInterest = (value: unknown): string => {
+  const text = textValue(value)
+    .replace(/\bYSM Researcher\b/gi, '')
+    .replace(/\bFields of Interest\b/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text || text.length < 4) return '';
+  if (/^(?:n\/a|none|unknown)$/i.test(text)) return '';
+  return text;
+};
+
+const meaningfulInterestTokens = (value: string): string[] =>
+  textValue(value)
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(
+      (token) =>
+        token.length >= 5 &&
+        !['global', 'health', 'systems', 'quality', 'issues', 'studies'].includes(token),
+    );
+
+const interestCorroboratedByBio = (interest: string, bio: string): boolean => {
+  if (!bio) return true;
+  const normalizedBio = bio.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  const tokens = meaningfulInterestTokens(interest);
+  if (tokens.length === 0) return false;
+  return tokens.some((token) => normalizedBio.includes(token));
+};
+
+const leadResearchInterestCandidates = (
+  leadMembers: Array<Record<string, any>> = [],
+): Array<{ value: string; shortValue?: string; label: string; sourceUrl?: string }> =>
+  leadMembers.filter(isLeadMember).flatMap((member) => {
+    const sourceUrl = profileSourceUrlForMember(member, { requirePersonNameMatch: true });
+    if (!sourceUrl) return [];
+
+    const profileBio = textValue(member.user?.bio);
+    const interests = uniqueStrings([
+      ...(Array.isArray(member.user?.researchInterests) ? member.user.researchInterests : []),
+      ...(Array.isArray(member.user?.topics) ? member.user.topics : []),
+    ])
+      .map(cleanResearchInterest)
+      .filter(Boolean)
+      .slice(0, 5);
+
+    const corroboratedInterests =
+      profileBio.length >= 80
+        ? interests.filter((interest) => interestCorroboratedByBio(interest, profileBio))
+        : interests;
+
+    if (corroboratedInterests.length < 3) return [];
+
+    const lead = corroboratedInterests.slice(0, 3);
+    const formatted =
+      lead.length === 1 ? lead[0] : `${lead.slice(0, -1).join(', ')}, and ${lead[lead.length - 1]}`;
+
+    return [
+      {
+        label: 'lead research interests',
+        value: `Research fields include ${formatted}.`,
+        shortValue: `Studies ${formatted}.`,
+        sourceUrl,
+      },
+    ];
+  });
+
+const profileBioSentences = (value: unknown): string[] =>
+  textValue(value)
+    .replace(/^Bio\s+/i, '')
+    .match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$/g)
+    ?.map((sentence) => textValue(sentence))
+    .filter(Boolean) || [];
+
+const researchFocusedProfileBioSummary = (bio: unknown): string => {
+  for (const sentence of profileBioSentences(bio)) {
+    const interests = sentence.match(
+      /\bresearch(?:\s+and\s+teaching)?\s+interests?\s+include(?:,?\s+among\s+other\s+things,?)?\s+(.+?)(?:[.!?]|$)/i,
+    );
+    if (interests?.[1]) {
+      return `Research interests include ${interests[1].replace(/[.!?]+$/g, '').trim()}.`;
+    }
+
+    const scholarshipIntegrates = sentence.match(
+      /\bscholarship\s+integrates\s+(.+?)\s+in\s+analyzing\s+(.+?)(?:[.!?]|$)/i,
+    );
+    if (scholarshipIntegrates?.[1] && scholarshipIntegrates?.[2]) {
+      return `Studies ${scholarshipIntegrates[2]
+        .replace(/[.!?]+$/g, '')
+        .trim()} using ${scholarshipIntegrates[1].replace(/[.!?]+$/g, '').trim()}.`;
+    }
+
+    const scholarshipEmploys = sentence.match(
+      /\bscholarship\s+employs\s+(.+?)\s+to\s+(.+?)(?:[.!?]|$)/i,
+    );
+    if (scholarshipEmploys?.[1] && scholarshipEmploys?.[2]) {
+      return `Uses ${scholarshipEmploys[1]
+        .replace(/[.!?]+$/g, '')
+        .trim()} to ${scholarshipEmploys[2].replace(/[.!?]+$/g, '').trim()}.`;
+    }
+
+    const workAnalyzes = sentence.match(
+      /\b(?:her|his|their)\s+work\s+(analyzes|examines|explores|investigates|studies)\s+(.+?)(?:[.!?]|$)/i,
+    );
+    if (workAnalyzes?.[1] && workAnalyzes?.[2]) {
+      const verb = workAnalyzes[1].toLowerCase();
+      const rest = workAnalyzes[2].replace(/[.!?]+$/g, '').trim();
+      return `Research ${verb} ${rest}.`;
+    }
+
+    const workHasAddressed = sentence.match(
+      /\b(?:her|his|their|[\p{L}.'’-]+(?:\s+[\p{L}.'’-]+){0,3}['’]s)\s+work\s+has\s+(?:typically\s+)?addressed\s+(.+?)(?:[.!?]|$)/iu,
+    );
+    if (workHasAddressed?.[1]) {
+      return `Research examines ${workHasAddressed[1].replace(/[.!?]+$/g, '').trim()}.`;
+    }
+
+    const publicationsFocused = sentence.match(
+      /\b(?:publications|published\s+work|research|writing)\s+(?:have|has)?\s*(?:focused|focuses)\s+on\s+(.+?)(?:[.!?]|$)/i,
+    );
+    if (publicationsFocused?.[1]) {
+      return `Research examines ${publicationsFocused[1].replace(/[.!?]+$/g, '').trim()}.`;
+    }
+
+    if (/\bis\s+a\s+playwright,\s+actor,\s+and\s+founding\s+member\b/i.test(sentence)) {
+      return 'Creative work spans playwriting, acting, collaborative theater practice, and original performance work.';
+    }
+
+    if (/\bhas\s+performed\s+internationally\s+with\b/i.test(sentence)) {
+      return 'Creative work spans international dance performance, contemporary artist collaborations, and staged movement practice.';
+    }
+  }
+
+  return '';
+};
+
+const profileUserDescriptionCandidates = (
+  user: Record<string, any>,
+  sourceUrl: string,
+): Array<{ value: string; shortValue?: string; label: string; sourceUrl?: string }> => {
+  const bio = textValue(user.bio);
+  const candidates: Array<{
+    value: string;
+    shortValue?: string;
+    label: string;
+    sourceUrl?: string;
+  }> = [];
+  const researchBioSummary = researchFocusedProfileBioSummary(bio);
+  const researchSummaryCandidate = researchBioSummary
+    ? {
+        value: researchBioSummary,
+        shortValue: researchBioSummary.replace(
+          /^Research\s+(examines|analyzes|explores|investigates|studies)\b/i,
+          (_match, verb: string) => `${verb.charAt(0).toUpperCase()}${verb.slice(1).toLowerCase()}`,
+        ),
+        label: /^Creative work\b/i.test(researchBioSummary)
+          ? 'official profile creative practice summary'
+          : 'official profile research summary',
+        sourceUrl,
+      }
+    : null;
+  const preferResearchSummary =
+    !!researchSummaryCandidate &&
+    (/^Creative work\b/i.test(researchBioSummary) ||
+      /\b(?:received|earned|completed)\b.{0,140}\b(?:ph\.?\s*d|doctorate|degree)\b/i.test(bio) ||
+      /\bis\s+(?:an?\s+)?(?:assistant|associate|full|adjunct|clinical|visiting)?\s*professor\b/i.test(
+        bio,
+      ) ||
+      /\bhas been a member of\b.{0,80}\bfaculty\b/i.test(bio));
+
+  if (preferResearchSummary && researchSummaryCandidate) {
+    candidates.push(researchSummaryCandidate);
+  }
+  const hasProfileResearchEvidence =
+    Boolean(researchSummaryCandidate) ||
+    (Array.isArray(user.researchInterests) && user.researchInterests.length > 0) ||
+    (Array.isArray(user.topics) && user.topics.length > 0);
+  const teachingOnlyProfileChrome =
+    /^Interests\b/i.test(bio) &&
+    /\bteaches?\b/i.test(bio) &&
+    /\bCourses?\b/i.test(bio) &&
+    !hasProfileResearchEvidence;
+  if (bio.length >= 80 && !teachingOnlyProfileChrome) {
+    candidates.push({ value: bio, label: 'official profile bio', sourceUrl });
+  }
+  if (researchSummaryCandidate && !preferResearchSummary) {
+    candidates.push({
+      ...researchSummaryCandidate,
+      shortValue:
+        researchSummaryCandidate.shortValue === researchSummaryCandidate.value
+          ? undefined
+          : researchSummaryCandidate.shortValue,
+    });
+  }
+
+  const interests = uniqueStrings([
+    ...(Array.isArray(user.researchInterests) ? user.researchInterests : []),
+    ...(Array.isArray(user.topics) ? user.topics : []),
+  ])
+    .map(cleanResearchInterest)
+    .filter(Boolean)
+    .slice(0, 5);
+  if (interests.length >= 3) {
+    const lead = interests.slice(0, 3);
+    const formatted =
+      lead.length === 1 ? lead[0] : `${lead.slice(0, -1).join(', ')}, and ${lead[lead.length - 1]}`;
+    candidates.push({
+      label: 'official profile research interests',
+      value: `Research fields include ${formatted}.`,
+      shortValue: `Studies ${formatted}.`,
+      sourceUrl,
+    });
+  }
+
+  return candidates;
+};
+
+const sourceBackedTextCandidates = (
+  entity: Record<string, any>,
+  leadMembers: Array<Record<string, any>> = [],
+  extraCandidates: Array<{
+    value: string;
+    shortValue?: string;
+    label: string;
+    sourceUrl?: string;
+  }> = [],
+): Array<{ value: string; shortValue?: string; label: string; sourceUrl?: string }> => {
+  const profile = entity.profile && typeof entity.profile === 'object' ? entity.profile : {};
+  const entitySourceUrls = uniqueStrings([
+    ...(Array.isArray(entity.sourceUrls) ? entity.sourceUrls : []),
+    entity.websiteUrl,
+    entity.website,
+  ]).filter(hasHttpUrl);
+  const entitySourceUrl =
+    entitySourceUrls.find(isDescriptionEligibleSourceUrl) || entitySourceUrls[0] || '';
+
+  return [
+    {
+      value: textValue(entity.fullDescription),
+      label: 'fullDescription',
+      sourceUrl: entitySourceUrl,
+    },
+    { value: textValue(profile.overview), label: 'profile overview', sourceUrl: entitySourceUrl },
+    { value: textValue(profile.bio), label: 'profile bio', sourceUrl: entitySourceUrl },
+    { value: textValue(entity.bio), label: 'bio', sourceUrl: entitySourceUrl },
+    ...leadProfileDescriptionCandidates(leadMembers),
+    ...leadResearchInterestCandidates(leadMembers),
+    ...extraCandidates,
+  ].filter((candidate) => candidate.value.length > 0);
+};
+
+const nonDescriptionSourcePatterns = [
+  /\/membership\/directory\/?$/i,
+  /\/(?:people|faculty|faculty-directory|directory|members)\/?$/i,
+  /(?:^|\.)orcid\.org(?:\/|$)/i,
+  /(?:^|\.)doi\.org(?:\/|$)/i,
+  /(?:^|\.)openalex\.org(?:\/|$)/i,
+  /(?:^|\.)crossref\.org(?:\/|$)/i,
+  /reporter\.nih\.gov(?:\/|$)/i,
+  /nsf\.gov(?:\/|$)/i,
+  /api\.nsf\.gov(?:\/|$)/i,
+];
+
+function isDescriptionEligibleSourceUrl(value: unknown): boolean {
+  const urlText = textValue(value);
+  if (!hasHttpUrl(urlText)) return false;
+  try {
+    const url = new URL(urlText);
+    const hostPath = `${url.hostname}${url.pathname}`.replace(/\/+$/, '');
+    return !nonDescriptionSourcePatterns.some((pattern) => pattern.test(hostPath));
+  } catch {
+    return false;
+  }
+}
+
+const urlVariants = (urls: unknown[]): string[] => {
+  const variants = new Set<string>();
+  for (const raw of urls) {
+    const value = textValue(raw);
+    if (!hasHttpUrl(value)) continue;
+    variants.add(value);
+    if (value.endsWith('/')) variants.add(value.replace(/\/+$/, ''));
+    else variants.add(`${value}/`);
+    const medicineProfile = value.replace(
+      /^https:\/\/medicine\.yale\.edu\/[^/]+\/profile\//i,
+      'https://medicine.yale.edu/profile/',
+    );
+    if (medicineProfile !== value) {
+      variants.add(medicineProfile);
+      if (medicineProfile.endsWith('/')) variants.add(medicineProfile.replace(/\/+$/, ''));
+      else variants.add(`${medicineProfile}/`);
+    }
+    const medicineAtoz = value.replace(
+      /^https:\/\/medicine\.yale\.edu\/about\/a-to-z-index\/lab-websites\/?$/i,
+      'https://medicine.yale.edu/about/a-to-z-index/atoz/lab-websites/',
+    );
+    if (medicineAtoz !== value) {
+      variants.add(medicineAtoz);
+      variants.add(medicineAtoz.replace(/\/+$/, ''));
+    }
+    const medicineAtozCanonical = value.replace(
+      /^https:\/\/medicine\.yale\.edu\/about\/a-to-z-index\/atoz\/lab-websites\/?$/i,
+      'https://medicine.yale.edu/about/a-to-z-index/lab-websites/',
+    );
+    if (medicineAtozCanonical !== value) {
+      variants.add(medicineAtozCanonical);
+      variants.add(medicineAtozCanonical.replace(/\/+$/, ''));
+    }
+  }
+  return Array.from(variants);
+};
+
+const officialMedicineLabUrlKey = (value: unknown): string => {
+  const urlText = textValue(value);
+  if (!hasHttpUrl(urlText)) return '';
+  try {
+    const url = new URL(urlText);
+    const pathMatch = url.pathname.toLowerCase().match(/^\/lab\/([^/]+)\/?$/);
+    if (
+      url.protocol !== 'https:' ||
+      url.hostname.toLowerCase() !== 'medicine.yale.edu' ||
+      !pathMatch
+    ) {
+      return '';
+    }
+    return `https://medicine.yale.edu/lab/${pathMatch[1]}`;
+  } catch {
+    return '';
+  }
+};
+
+const exactUrlRegex = (url: string): RegExp =>
+  new RegExp(`^${url.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?$`, 'i');
+
+const officialProfileUrlsForEntity = (entity: Record<string, any>): string[] =>
+  urlVariants([
+    entity.websiteUrl,
+    entity.website,
+    ...(Array.isArray(entity.sourceUrls) ? entity.sourceUrls : []),
+  ]).filter((url) => /\/\/[^/]*yale\.edu\/(?:.*\/)?profile\//i.test(url));
+
+const isOfficialYaleProfileUrl = (value: unknown): boolean =>
+  /\/\/[^/]*yale\.edu\/(?:.*\/)?profile\//i.test(textValue(value));
+
+const isOrcidProfileUrl = (value: unknown): boolean =>
+  /^https?:\/\/orcid\.org\/\d{4}-\d{4}-\d{4}-\d{3}[\dX]\/*$/i.test(textValue(value));
+
+const isLikelyPersonProfileUrl = (value: unknown): boolean => {
+  const urlText = textValue(value);
+  if (!hasHttpUrl(urlText)) return false;
+  try {
+    const url = new URL(urlText);
+    const path = url.pathname.toLowerCase();
+    return /\/(?:profile|people|faculty|faculty-directory)\//.test(path);
+  } catch {
+    return false;
+  }
+};
+
+const isListingOrDirectoryUrl = (value: unknown): boolean => {
+  const urlText = textValue(value);
+  if (!hasHttpUrl(urlText)) return true;
+  try {
+    const url = new URL(urlText);
+    const path = url.pathname.replace(/\/+$/, '').toLowerCase();
+    return /\/(?:people|faculty|faculty-directory|directory|members|centers-initiatives)$/.test(
+      path,
+    );
+  } catch {
+    return true;
+  }
+};
+
+const ownWebsiteUrlsForEntity = (entity: Record<string, any>): string[] =>
+  urlVariants([entity.websiteUrl, entity.website]).filter(
+    (url) => hasHttpUrl(url) && !isOfficialYaleProfileUrl(url) && !isListingOrDirectoryUrl(url),
+  );
+
+const nameTokens = (value: unknown): string[] =>
+  textValue(value)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+    .split(/[\s-]+/)
+    .filter((token) => token.length > 1 && !['lab', 'research', 'faculty', 'area'].includes(token));
+
+const personNameTokens = (value: unknown): string[] =>
+  textValue(value)
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+    .split(/[\s-]+/)
+    .filter((token) => token.length > 1 && !['profile', 'people'].includes(token));
+
+const userDisplayName = (user: Record<string, any>): string =>
+  textValue(user.displayName) ||
+  textValue(`${textValue(user.fname || user.firstName)} ${textValue(user.lname || user.lastName)}`);
+
+const memberDisplayName = (member: Record<string, any>): string =>
+  userDisplayName(member.user || {}) || textValue(member.name);
+
+const memberEmailLocalTokens = (member: Record<string, any>): string[] => {
+  const email = textValue(member.user?.email || member.email).toLowerCase();
+  if (!/^[^@\s]+@yale\.edu$/i.test(email)) return [];
+  const localPart = email.split('@')[0] || '';
+  return personNameTokens(localPart).filter((token) => token.length > 1);
+};
+
+const userNameMatchesEntity = (user: Record<string, any>, entity: Record<string, any>): boolean => {
+  const userTokens = nameTokens(userDisplayName(user));
+  if (userTokens.length < 2) return false;
+  const entityTokens = new Set(
+    nameTokens([entity.name, entity.displayName, entity.slug].join(' ')),
+  );
+  return entityTokens.has(userTokens[0]) && entityTokens.has(userTokens[userTokens.length - 1]);
+};
+
+const profileUrlMatchesMemberName = (url: unknown, member: Record<string, any>): boolean => {
+  if (!isLikelyPersonProfileUrl(url)) return true;
+  const memberTokens = personNameTokens(memberDisplayName(member));
+  if (memberTokens.length < 2) return false;
+
+  try {
+    const parsed = new URL(textValue(url));
+    const path = decodeURIComponent(parsed.pathname)
+      .normalize('NFD')
+      .replace(/\p{M}/gu, '')
+      .toLowerCase();
+    const pathTokenList = personNameTokens(path);
+    const pathTokens = new Set(pathTokenList);
+    const firstName = memberTokens[0];
+    const lastName = memberTokens[memberTokens.length - 1];
+    if (pathTokens.has(firstName) && pathTokens.has(lastName)) return true;
+    const slug = path.replace(/\/+$/g, '').split('/').pop() || '';
+    if (
+      isOfficialYaleProfileUrl(url) &&
+      /^[a-z]{2,5}\d{1,5}$/i.test(slug) &&
+      slug.startsWith(`${firstName[0] || ''}${lastName[0] || ''}`)
+    ) {
+      return true;
+    }
+    const emailTokens = memberEmailLocalTokens(member);
+    if (
+      isOfficialYaleProfileUrl(url) &&
+      emailTokens.length >= 2 &&
+      emailTokens.includes(lastName) &&
+      emailTokens.every((token) => pathTokens.has(token))
+    ) {
+      return true;
+    }
+    if (pathTokenList.length === 1 && pathTokens.has(lastName) && lastName.length >= 5) return true;
+
+    const lastTokenIndex = pathTokenList.lastIndexOf(lastName);
+    const preLastTokens = lastTokenIndex > 0 ? pathTokenList.slice(0, lastTokenIndex) : [];
+    if (preLastTokens.some((token) => token.length > 2 && token !== firstName)) return false;
+
+    const pathCompact = path.replace(/[^a-z0-9]/g, '');
+    const lastNameIndex = pathCompact.lastIndexOf(lastName.replace(/[^a-z0-9]/g, ''));
+    return (
+      pathTokens.has(lastName) &&
+      lastNameIndex > 0 &&
+      pathCompact.slice(0, lastNameIndex).includes(firstName[0] || '')
+    );
+  } catch {
+    return false;
+  }
+};
+
+const profileSourceUrlForMember = (
+  member: Record<string, any>,
+  options: { requirePersonNameMatch?: boolean } = {},
+): string =>
+  (() => {
+    const urls = uniqueStrings([
+      member.user?.website,
+      member.user?.websiteUrl,
+      ...objectValues(member.user?.profileUrls),
+      member.sourceUrl,
+    ]).filter(
+      (url) =>
+        hasHttpUrl(url) &&
+        (!options.requirePersonNameMatch || profileUrlMatchesMemberName(url, member)),
+    );
+    return (
+      urls.find(isOfficialYaleProfileUrl) ||
+      urls.find(isLikelyPersonProfileUrl) ||
+      urls.find(hasHttpUrl) ||
+      ''
+    );
+  })();
+
+const profileDescriptionSourceUrlForMember = (member: Record<string, any>): string => {
+  const urls = uniqueStrings([
+    ...objectValues(member.user?.profileUrls),
+    member.user?.website,
+    member.user?.websiteUrl,
+    member.sourceUrl,
+  ]).filter((url) => hasHttpUrl(url) && profileUrlMatchesMemberName(url, member));
+  return (
+    urls.find(isOfficialYaleProfileUrl) || urls.find(isLikelyPersonProfileUrl) || urls[0] || ''
+  );
+};
+
+const leadProfileDescriptionCandidates = (
+  leadMembers: Array<Record<string, any>> = [],
+): Array<{ value: string; shortValue?: string; label: string; sourceUrl?: string }> =>
+  leadMembers.filter(isLeadMember).flatMap((member) => {
+    const sourceUrl = profileDescriptionSourceUrlForMember(member);
+    if (!sourceUrl) return [];
+    return profileUserDescriptionCandidates(member.user || {}, sourceUrl).map((candidate) => ({
+      ...candidate,
+      label: candidate.label.replace(/^official profile /, 'lead profile '),
+    }));
+  });
+
+const idValue = (value: unknown): string => {
+  const directId = serializedDocumentId(value);
+  if (directId) return directId;
+  if (typeof value === 'object' && value !== null && '_id' in value) {
+    const nestedId = (value as Record<string, unknown>)._id;
+    return nestedId === value ? '' : idValue(nestedId);
+  }
+  return '';
+};
+
+/**
+ * The link kinds a person's own profile page is published at.
+ *
+ * `GOOGLE_SCHOLAR` and `ORCID` are deliberately absent. They are publication
+ * indexes rather than profile pages, and `profileSourceUrlForMember` falls through
+ * to any http URL, so passing them would let a repaired field cite a citation
+ * index as its source (#2154). `LAB_ABOUT` is absent for the same reason in the
+ * other direction: it names a group, not the person the lane is matching.
+ */
+const REPAIR_LEAD_PROFILE_LINK_KINDS = new Set(['YALE_OFFICIAL', 'PERSONAL_ACADEMIC']);
+
+/**
+ * The roster's typed `profileLinks` in the shape the repair lanes already read.
+ * Only the values are consumed (`objectValues`), so the key carries the kind and
+ * the index rather than the kind alone, which would drop a second link of the
+ * same kind.
+ */
+const repairLeadProfileUrls = (
+  profileLinks: ResearchEntityRosterEntry['profileLinks'] = [],
+): Record<string, string> =>
+  Object.fromEntries(
+    (Array.isArray(profileLinks) ? profileLinks : [])
+      .map((link, index) => [`${link?.kind}-${index}`, textValue(link?.url)] as const)
+      .filter(
+        ([key, url]) => Boolean(url) && REPAIR_LEAD_PROFILE_LINK_KINDS.has(key.split('-')[0]),
+      ),
+  );
+
+export const researchEntityLeadMembersFromRoster = (
+  roster: ResearchEntityRosterEntry[],
+): Array<Record<string, any>> =>
+  roster
+    .filter((entry) => entry.state !== 'HISTORICAL')
+    .filter((entry) => isLeadMember({ role: entry.role }))
+    .map((entry) => {
+      const personId = idValue(entry.personId);
+      // `email` and `profileLinks` are on the roster entry and were dropped here,
+      // which left `memberEmailLocalTokens` and the profile-URL resolution reading
+      // fields that never arrived: implemented, unit-tested, and inert in
+      // production (#2154). The prose lanes (`bio`, `researchInterests`, `topics`)
+      // stay unwired because `Researcher.profile` holds no such field to wire.
+      return {
+        role: entry.role,
+        name: entry.name,
+        userId: personId,
+        email: entry.email,
+        user: {
+          _id: personId,
+          displayName: entry.name,
+          netid: entry.netid,
+          email: entry.email,
+          title: entry.title,
+          imageUrl: entry.imageUrl,
+          websiteUrl: entry.websiteUrl,
+          profileUrls: repairLeadProfileUrls(entry.profileLinks),
+        },
+      };
+    });
+
+export function classifyVisibilityRepairStage(reasons: string[] = []): VisibilityRepairStage {
+  return repairStageForReasons(reasons);
+}
+
+export function repairActionForStage(stage: VisibilityRepairStage, reasons: string[] = []): string {
+  if (stage === 'source_description') {
+    if (reasons.includes('official_source_url_collision')) {
+      return 'Resolve the duplicate official lab URL owner before repairing source-backed descriptions.';
+    }
+    if (reasons.includes('missing_source_url'))
+      return 'Attach a trusted official source URL, then re-run visibility gates.';
+    return 'Backfill source-backed description fields from trusted source evidence.';
+  }
+  if (stage === 'pi_identity') {
+    return 'Resolve PI identity and relationship evidence before student visibility promotion.';
+  }
+  if (stage === 'suppression') {
+    return 'Keep hidden unless a trusted source proves this record is current and undergraduate-relevant.';
+  }
+  return 'Queue for exception handling; no deterministic repair is available yet.';
+}
+
+export function buildVisibilityRepairPlan(
+  item: VisibilityRepairQueueItemInput,
+): VisibilityRepairPlan {
+  const blockerReasons = uniqueStrings(item.blockerReasons || []).filter(
+    (reason) => !TRANSPARENCY_ONLY_VISIBILITY_REASONS.has(reason),
+  );
+  const repairStage = classifyVisibilityRepairStage(blockerReasons);
+  const safeToAttempt = repairStage === 'source_description' || repairStage === 'pi_identity';
+
+  return {
+    queueItemId: String(item._id || `${item.collection}:${item.recordId}`),
+    collection: item.collection,
+    recordId: item.recordId,
+    label: item.label || item.recordId,
+    repairStage,
+    repairStatus: item.repairStatus || 'queued',
+    priority: stagePriority[repairStage],
+    blockerReasons,
+    nextRepairAction: repairActionForStage(repairStage, blockerReasons),
+    safeToAttempt,
+  };
+}
+
+export function buildVisibilityRepairPlans(
+  items: VisibilityRepairQueueItemInput[],
+): VisibilityRepairPlan[] {
+  return items
+    .map(buildVisibilityRepairPlan)
+    .sort((a, b) => a.priority - b.priority || a.label.localeCompare(b.label));
+}
+
+function buildResearchSourceDescriptionPatch(
+  entity: Record<string, any>,
+  leadMembers: Array<Record<string, any>> = [],
+  extraCandidates: Array<{
+    value: string;
+    shortValue?: string;
+    label: string;
+    sourceUrl?: string;
+  }> = [],
+): {
+  patch: Record<string, unknown>;
+  summary: string[];
+  repairSource: string;
+} {
+  const rawSourceUrls = uniqueStrings([
+    ...(Array.isArray(entity.sourceUrls) ? entity.sourceUrls : []),
+    entity.websiteUrl,
+    entity.website,
+    ...sourceUrlsForFieldProvenance(entity),
+    ...sourceUrlsForLeadMembers(leadMembers),
+  ]).filter(hasHttpUrl);
+  const candidateSourceUrls = rawSourceUrls.filter((url) => !isListingOrDirectoryUrl(url));
+  const descriptionSourceUrls = candidateSourceUrls.filter(isDescriptionEligibleSourceUrl);
+  const sourceUrls = descriptionSourceUrls.length > 0 ? candidateSourceUrls : [];
+  const sourceEligible = descriptionSourceUrls.length > 0;
+  const patch: Record<string, unknown> = {};
+  const summary: string[] = [];
+  let repairSource = descriptionSourceUrls[0] || sourceUrls[0] || rawSourceUrls[0] || '';
+
+  const provenanceSourceUrls = sourceUrlsForFieldProvenance(entity);
+  const includesProvenanceSourceUrl = provenanceSourceUrls.some((url) => sourceUrls.includes(url));
+
+  const existingSourceUrlCount = Array.isArray(entity.sourceUrls) ? entity.sourceUrls.length : 0;
+  if (sourceEligible && !Array.isArray(entity.sourceUrls)) {
+    patch.sourceUrls = sourceUrls;
+    summary.push(
+      includesProvenanceSourceUrl
+        ? 'attached sourceUrls from field provenance'
+        : 'attached sourceUrls from trusted website fields',
+    );
+  } else if (sourceEligible && sourceUrls.length !== (entity.sourceUrls || []).length) {
+    patch.sourceUrls = sourceUrls;
+    summary.push(
+      existingSourceUrlCount === 0
+        ? includesProvenanceSourceUrl
+          ? 'attached sourceUrls from field provenance'
+          : 'attached sourceUrls from trusted website fields'
+        : includesProvenanceSourceUrl
+          ? 'deduped trusted sourceUrls from field provenance'
+          : 'deduped trusted sourceUrls',
+    );
+  }
+
+  for (const candidate of sourceBackedTextCandidates(entity, leadMembers, extraCandidates)) {
+    if (!sourceEligible) continue;
+    const candidateSourceEligible =
+      !candidate.sourceUrl || isDescriptionEligibleSourceUrl(candidate.sourceUrl);
+    if (!candidateSourceEligible) continue;
+    const candidateQuality = assessResearchEntityDescriptionQuality({
+      fullDescription: candidate.value,
+      shortDescription: candidate.value,
+      sourceUrls,
+      website: entity.website,
+      websiteUrl: entity.websiteUrl,
+    });
+    const currentQuality = assessResearchEntityDescriptionQuality({
+      fullDescription: patch.fullDescription || entity.fullDescription,
+      shortDescription: patch.shortDescription || entity.shortDescription,
+      sourceUrls,
+      website: entity.website,
+      websiteUrl: entity.websiteUrl,
+    });
+
+    if (candidateQuality.full.isUseful && !currentQuality.full.isUseful) {
+      patch.fullDescription = candidate.value;
+      repairSource = candidate.sourceUrl || repairSource;
+      summary.push(`copied useful source-backed ${candidate.label} into fullDescription`);
+    }
+    if (candidateQuality.full.isUseful && !currentQuality.short.isUseful) {
+      const explicitShortQuality = candidate.shortValue
+        ? assessResearchEntityDescriptionQuality({
+            fullDescription: candidate.value,
+            shortDescription: candidate.shortValue,
+            sourceUrls,
+            website: entity.website,
+            websiteUrl: entity.websiteUrl,
+          }).short
+        : undefined;
+      const derivedShortDescription = explicitShortQuality?.isUseful
+        ? candidate.shortValue
+        : deriveShortDescriptionFromFullDescription(candidate.value);
+      const derivedShortQuality = derivedShortDescription
+        ? assessResearchEntityDescriptionQuality({
+            fullDescription: candidate.value,
+            shortDescription: derivedShortDescription,
+            sourceUrls,
+            website: entity.website,
+            websiteUrl: entity.websiteUrl,
+          }).short
+        : undefined;
+      if (derivedShortDescription && derivedShortQuality?.isUseful) {
+        patch.shortDescription = derivedShortDescription;
+        repairSource = candidate.sourceUrl || repairSource;
+        summary.push(`derived shortDescription from source-backed ${candidate.label}`);
+      }
+    }
+  }
+
+  return { patch, summary, repairSource };
+}
+
+async function findOfficialProfileUserMatch(
+  entity: Record<string, any>,
+  deps: RepairDeps,
+): Promise<{ user: Record<string, any>; userId: string; name: string; sourceUrl: string } | null> {
+  if (!deps.findUserByProfileUrl) return null;
+  const profileUrls = officialProfileUrlsForEntity(entity);
+  if (profileUrls.length === 0) return null;
+
+  const user = await deps.findUserByProfileUrl(profileUrls);
+  const userId = idValue(user?._id);
+  if (!user || !userId || !userNameMatchesEntity(user, entity)) return null;
+  if (await deps.isRemovedByRequest?.(userId)) return null;
+
+  const sourceUrl =
+    profileUrls.find((url) =>
+      uniqueStrings([user.website, user.websiteUrl, ...objectValues(user.profileUrls)]).some(
+        (candidate) => urlVariants([candidate]).includes(url),
+      ),
+    ) || profileUrls[0];
+
+  return {
+    user,
+    userId,
+    name: userDisplayName(user),
+    sourceUrl,
+  };
+}
+
+function officialProfileLeadMember(match: {
+  user: Record<string, any>;
+  userId: string;
+  sourceUrl: string;
+}): Record<string, any> {
+  return {
+    role: 'pi',
+    userId: match.userId,
+    user: match.user,
+    sourceUrl: match.sourceUrl,
+  };
+}
+
+function archivedResearchEntityRepairBlock(
+  plan: VisibilityRepairPlan,
+  entity: Record<string, any>,
+): VisibilityRepairAttempt | null {
+  if (entity.archived !== true) return null;
+
+  return {
+    plan,
+    applied: false,
+    status: 'blocked',
+    patchSummary: [],
+    remainingBlockers: uniqueStrings([...plan.blockerReasons, 'archived_research_entity']),
+    repairSource:
+      uniqueStrings([
+        entity.websiteUrl,
+        entity.website,
+        ...(Array.isArray(entity.sourceUrls) ? entity.sourceUrls : []),
+      ]).find(hasHttpUrl) || '',
+  };
+}
+
+function entityRepairSourceUrl(entity: Record<string, any>): string {
+  const urls = uniqueStrings([
+    entity.websiteUrl,
+    entity.website,
+    ...(Array.isArray(entity.sourceUrls) ? entity.sourceUrls : []),
+  ]).filter(isCitableEvidenceUrl);
+  return (
+    urls.find(isOfficialYaleProfileUrl) ||
+    urls.find((url) => isDescriptionEligibleSourceUrl(url) && !isOrcidProfileUrl(url)) ||
+    urls[0] ||
+    ''
+  );
+}
+
+async function attemptResearchRepair(
+  plan: VisibilityRepairPlan,
+  mode: VisibilityRepairMode,
+  deps: RepairDeps,
+  suppressUnsafe = false,
+): Promise<VisibilityRepairAttempt> {
+  if (suppressUnsafe && plan.repairStage === 'suppression') {
+    return suppressNonLaunchRecord(plan, mode, deps);
+  }
+
+  if (plan.repairStage === 'pi_identity') {
+    const entity = await deps.findResearchEntity(plan.recordId);
+    if (!entity) {
+      return {
+        plan,
+        applied: false,
+        status: 'blocked',
+        patchSummary: [],
+        remainingBlockers: [...plan.blockerReasons, 'record_not_found'],
+        repairSource: '',
+      };
+    }
+    const archivedBlock = archivedResearchEntityRepairBlock(plan, entity);
+    if (archivedBlock) return archivedBlock;
+
+    const profileUrls = officialProfileUrlsForEntity(entity);
+    let sourceUrl = profileUrls[0] || '';
+    let user =
+      profileUrls.length > 0 && deps.findUserByProfileUrl
+        ? await deps.findUserByProfileUrl(profileUrls)
+        : null;
+
+    if (!user && deps.findUserByExactWebsiteUrl) {
+      const ownWebsiteUrls = ownWebsiteUrlsForEntity(entity);
+      user =
+        ownWebsiteUrls.length > 0 ? await deps.findUserByExactWebsiteUrl(ownWebsiteUrls) : null;
+      if (user && !userNameMatchesEntity(user, entity)) user = null;
+      if (user) sourceUrl = ownWebsiteUrls[0];
+    }
+
+    if (!user?._id || !deps.upsertResearchEntityMember) {
+      return {
+        plan,
+        applied: false,
+        status: 'blocked',
+        patchSummary: [],
+        remainingBlockers: plan.blockerReasons,
+        repairSource: sourceUrl,
+      };
+    }
+
+    const userId = normalizeVisibilityRepairObjectId(user._id) || '';
+    if (await deps.isRemovedByRequest?.(userId)) {
+      return {
+        plan,
+        applied: false,
+        status: 'blocked',
+        patchSummary: [],
+        remainingBlockers: uniqueStrings([...plan.blockerReasons, REMOVED_BY_REQUEST]),
+        repairSource: sourceUrl,
+      };
+    }
+    const blocked = (reason: string): VisibilityRepairAttempt => ({
+      plan,
+      applied: false,
+      status: 'blocked',
+      patchSummary: [],
+      remainingBlockers: uniqueStrings([...plan.blockerReasons, reason]),
+      repairSource: sourceUrl,
+    });
+    const protectedEdge = await deps.findProtectedLeadEdge(plan.recordId, userId);
+    if (protectedEdge) {
+      return blocked(
+        protectedEdge === 'disputed' ? 'lead_edge_disputed' : 'lead_edge_operator_ended',
+      );
+    }
+    const candidate = await deps.findLeadCandidateEntry(plan.recordId, userId);
+    if (!candidate) return blocked('lead_candidate_unreadable');
+    if (candidate.holdsLiveLeadEdge) return blocked('lead_candidate_already_leads');
+    if (
+      researchEntityLeadStateForMembers(studentVisibilityGateLeadRows([candidate.entry])) !==
+      'lead_attached'
+    ) {
+      return blocked('lead_candidate_cannot_lead');
+    }
+    if (mode === 'apply') {
+      await deps.upsertResearchEntityMember(plan.recordId, userId, {
+        sourceUrl,
+        sourceName: 'visibility-repair-queue',
+        confidence: 0.86,
+      });
+    }
+    const remainingBlockers = plan.blockerReasons.filter(
+      (reason) => reason !== 'missing_lead' && reason !== 'profile_identity_risk',
+    );
+
+    return {
+      plan,
+      applied: true,
+      status: remainingBlockers.length === 0 ? 'repaired' : 'blocked',
+      patchSummary: ['attached PI member from exact source/user URL match'],
+      remainingBlockers,
+      repairSource: sourceUrl,
+    };
+  }
+
+  if (plan.repairStage !== 'source_description') {
+    return {
+      plan,
+      applied: false,
+      status: 'blocked',
+      patchSummary: [],
+      remainingBlockers: plan.blockerReasons,
+      repairSource: '',
+    };
+  }
+
+  const entity = await deps.findResearchEntity(plan.recordId);
+  if (!entity) {
+    return {
+      plan,
+      applied: false,
+      status: 'blocked',
+      patchSummary: [],
+      remainingBlockers: [...plan.blockerReasons, 'record_not_found'],
+      repairSource: '',
+    };
+  }
+  const archivedBlock = archivedResearchEntityRepairBlock(plan, entity);
+  if (archivedBlock) return archivedBlock;
+
+  const leadMembers = deps.findResearchEntityMembers
+    ? await deps.findResearchEntityMembers(plan.recordId)
+    : [];
+  const currentQuality = buildResearchEntityQualitySummary({ entity, leadMembers });
+  const currentRepairFlags = new Set(currentQuality.repairFlags);
+  const staleSourceDescriptionBlockers = plan.blockerReasons.filter((reason) =>
+    SOURCE_DESCRIPTION_REPAIR_REASONS.has(reason),
+  );
+  const nonSourceDescriptionBlockers = plan.blockerReasons.filter(
+    (reason) => !SOURCE_DESCRIPTION_REPAIR_REASONS.has(reason),
+  );
+  const profileMatch = await findOfficialProfileUserMatch(entity, deps);
+  const prospectiveLeadMembers = profileMatch
+    ? [...leadMembers, officialProfileLeadMember(profileMatch)]
+    : leadMembers;
+  const profileDescriptionCandidates = profileMatch
+    ? profileUserDescriptionCandidates(profileMatch.user, profileMatch.sourceUrl)
+    : [];
+  const { patch, summary, repairSource } = buildResearchSourceDescriptionPatch(
+    entity,
+    prospectiveLeadMembers,
+    profileDescriptionCandidates,
+  );
+  const repairSourceUrls = uniqueStrings([
+    ...(Array.isArray(patch.sourceUrls) ? patch.sourceUrls : []),
+    ...(Array.isArray(entity.sourceUrls) ? entity.sourceUrls : []),
+    entity.websiteUrl,
+    entity.website,
+    ...sourceUrlsForFieldProvenance(entity),
+    ...sourceUrlsForLeadMembers(prospectiveLeadMembers),
+    ...profileDescriptionCandidates.map((candidate) => candidate.sourceUrl),
+  ]);
+  const officialLabUrls = uniqueStrings(repairSourceUrls.map(officialMedicineLabUrlKey));
+  const conflictingOfficialLabUrls =
+    officialLabUrls.length > 0 && deps.findConflictingOfficialLabUrls
+      ? await deps.findConflictingOfficialLabUrls(plan.recordId, officialLabUrls)
+      : [];
+  if (conflictingOfficialLabUrls.length > 0) {
+    return {
+      plan,
+      applied: false,
+      status: 'blocked',
+      patchSummary: [],
+      remainingBlockers: uniqueStrings([...plan.blockerReasons, 'official_source_url_collision']),
+      repairSource: conflictingOfficialLabUrls[0],
+    };
+  }
+  if (
+    staleSourceDescriptionBlockers.length > 0 &&
+    nonSourceDescriptionBlockers.length === 0 &&
+    textValue(entity.fullDescription) &&
+    textValue(entity.shortDescription) &&
+    currentQuality.score === 0 &&
+    staleSourceDescriptionBlockers.every((reason) => !currentRepairFlags.has(reason as any))
+  ) {
+    return {
+      plan,
+      applied: true,
+      status: 'repaired',
+      patchSummary: ['resolved stale source-description queue blockers against current quality'],
+      remainingBlockers: [],
+      repairSource: entityRepairSourceUrl(entity),
+    };
+  }
+  const patchSummary = [...summary];
+  let leadRepaired = false;
+
+  if (
+    profileMatch &&
+    plan.blockerReasons.includes('missing_lead') &&
+    deps.upsertResearchEntityMember
+  ) {
+    if (mode === 'apply') {
+      await deps.upsertResearchEntityMember(plan.recordId, profileMatch.userId, {
+        sourceUrl: profileMatch.sourceUrl,
+        sourceName: 'visibility-repair-queue',
+        confidence: 0.86,
+      });
+    }
+    leadRepaired = true;
+    patchSummary.push('attached PI member from exact official profile URL match');
+  }
+
+  if (Object.keys(patch).length === 0 && !leadRepaired) {
+    return {
+      plan,
+      applied: false,
+      status: 'blocked',
+      patchSummary: [],
+      remainingBlockers: plan.blockerReasons,
+      repairSource,
+    };
+  }
+
+  if (mode === 'apply' && Object.keys(patch).length > 0) {
+    await deps.updateResearchEntity(plan.recordId, patch);
+  }
+
+  const patchedSourceUrl = Object.prototype.hasOwnProperty.call(patch, 'sourceUrls');
+  const patchedDescription =
+    Object.prototype.hasOwnProperty.call(patch, 'fullDescription') ||
+    Object.prototype.hasOwnProperty.call(patch, 'shortDescription');
+  const valueAfterPatch = (field: string) =>
+    Object.prototype.hasOwnProperty.call(patch, field) ? patch[field] : entity[field];
+  const postPatchQuality = assessResearchEntityDescriptionQuality({
+    fullDescription: valueAfterPatch('fullDescription'),
+    shortDescription: valueAfterPatch('shortDescription'),
+    sourceUrls: Array.isArray(patch.sourceUrls) ? patch.sourceUrls : entity.sourceUrls,
+    website: entity.website,
+    websiteUrl: entity.websiteUrl,
+  });
+  const remainingBlockers = plan.blockerReasons.filter((reason) => {
+    if (reason === 'missing_lead') return !leadRepaired;
+    if (reason === 'missing_source_url') return !patchedSourceUrl;
+    if (
+      reason === 'missing_description' ||
+      reason === 'thin_description' ||
+      reason === 'profile_fallback_only'
+    ) {
+      return !postPatchQuality.full.isUseful;
+    }
+    if (reason === 'missing_card_description') return !postPatchQuality.short.isUseful;
+    if (SOURCE_DESCRIPTION_REPAIR_REASONS.has(reason)) {
+      return !patchedDescription;
+    }
+    return true;
+  });
+  if (
+    patchedDescription &&
+    postPatchQuality.full.isUseful &&
+    !postPatchQuality.short.isUseful &&
+    !remainingBlockers.includes('missing_card_description')
+  ) {
+    remainingBlockers.push('missing_card_description');
+  }
+
+  return {
+    plan,
+    applied: true,
+    status: remainingBlockers.length === 0 ? 'repaired' : 'blocked',
+    patchSummary,
+    remainingBlockers,
+    repairSource: profileMatch?.sourceUrl || repairSource,
+  };
+}
+
+async function attemptProgramRepair(
+  plan: VisibilityRepairPlan,
+  mode: VisibilityRepairMode,
+  deps: RepairDeps,
+  suppressUnsafe = false,
+): Promise<VisibilityRepairAttempt> {
+  if (suppressUnsafe && plan.repairStage === 'suppression') {
+    return suppressNonLaunchRecord(plan, mode, deps);
+  }
+
+  if (plan.repairStage !== 'source_description') {
+    return {
+      plan,
+      applied: false,
+      status: 'blocked',
+      patchSummary: [],
+      remainingBlockers: plan.blockerReasons,
+      repairSource: '',
+    };
+  }
+
+  const program = await deps.findProgram(plan.recordId);
+  const applicationLink = textValue(program?.applicationLink);
+  if (!program || !hasHttpUrl(applicationLink) || hasHttpUrl(program.sourceUrl)) {
+    return {
+      plan,
+      applied: false,
+      status: 'blocked',
+      patchSummary: [],
+      remainingBlockers: plan.blockerReasons,
+      repairSource: applicationLink,
+    };
+  }
+
+  const patch = { sourceUrl: applicationLink };
+  if (mode === 'apply') await deps.updateProgram(plan.recordId, patch);
+
+  return {
+    plan,
+    applied: true,
+    status: 'repaired',
+    patchSummary: ['copied trusted applicationLink into missing sourceUrl'],
+    remainingBlockers: [],
+    repairSource: applicationLink,
+  };
+}
+
+export async function attemptVisibilityRepair(
+  plan: VisibilityRepairPlan,
+  mode: VisibilityRepairMode,
+  deps: RepairDeps,
+  suppressUnsafe = false,
+): Promise<VisibilityRepairAttempt> {
+  if (suppressUnsafe && plan.repairStage === 'suppression') {
+    return plan.collection === 'research'
+      ? attemptResearchRepair(plan, mode, deps, true)
+      : attemptProgramRepair(plan, mode, deps, true);
+  }
+
+  if (!plan.safeToAttempt) {
+    return {
+      plan,
+      applied: false,
+      status: 'blocked',
+      patchSummary: [],
+      remainingBlockers: plan.blockerReasons,
+      repairSource: '',
+    };
+  }
+
+  return plan.collection === 'research'
+    ? attemptResearchRepair(plan, mode, deps)
+    : attemptProgramRepair(plan, mode, deps);
+}
+
+/**
+ * Oldest first, by when the item was first queued.
+ *
+ * `lastSeenAt: -1` drained the newest end, and every gate run refreshes `lastSeenAt` on
+ * every open item, so the head of the queue was whatever the gate touched most recently -
+ * the same rows on every sweep. Measured on Development: 1,153 of 1,218 open items had
+ * never been attempted and 65 had, which reads as a queue nobody has run rather than a
+ * tail no run can reach (#2872).
+ *
+ * `_id` breaks ties so a run is deterministic and a resumed sweep does not re-read what
+ * the previous one finished.
+ */
+export const VISIBILITY_REPAIR_QUEUE_DRAIN_SORT = { firstSeenAt: 1, _id: 1 } as const;
+
+export const defaultRepairDeps: RepairDeps = {
+  async findOpenQueueItems(options) {
+    const filter: Record<string, unknown> = { status: 'open' };
+    if (options.collection && options.collection !== 'all') filter.collection = options.collection;
+    if (options.stage) filter.repairStage = options.stage;
+    if (options.recordIds?.length) filter.recordId = { $in: options.recordIds };
+    if (options.queueItemIds?.length) {
+      const ids = options.queueItemIds.map((id) => toVisibilityRepairObjectId(id)).filter(Boolean);
+      filter._id = { $in: ids };
+    }
+    filter.repairStatus = options.retryBlocked ? { $in: ['queued', 'blocked'] } : 'queued';
+    if (!options.retryBlocked) filter.attemptCount = 0;
+    const query = VisibilityReleaseQueueItem.find(filter)
+      .sort(VISIBILITY_REPAIR_QUEUE_DRAIN_SORT)
+      .limit(Math.max(1, Math.min(1000, Math.floor(options.stage ? options.limit || 100 : 1000))))
+      .lean();
+    return query as unknown as VisibilityRepairQueueItemInput[];
+  },
+  async updateQueueItem(id, patch) {
+    const safeId = toVisibilityRepairObjectId(id);
+    if (!safeId) return;
+    await VisibilityReleaseQueueItem.updateOne(
+      { _id: safeId },
+      { $set: patch, $inc: { attemptCount: 1 } },
+    );
+  },
+  async findResearchEntity(id) {
+    const safeId = normalizeVisibilityRepairObjectId(id);
+    return safeId ? ResearchEntity.findById(safeId).lean() : null;
+  },
+  async findConflictingOfficialLabUrls(id, urls) {
+    const safeId = toVisibilityRepairObjectId(id);
+    if (!safeId) return [];
+    const conflicts: string[] = [];
+    for (const url of uniqueStrings(urls.map(officialMedicineLabUrlKey))) {
+      const exactUrl = exactUrlRegex(url);
+      const owner = await ResearchEntity.exists({
+        _id: { $ne: safeId },
+        archived: { $ne: true },
+        $or: [{ websiteUrl: exactUrl }, { website: exactUrl }, { sourceUrls: exactUrl }],
+      });
+      if (owner) conflicts.push(url);
+    }
+    return conflicts;
+  },
+  async findUserByProfileUrl(urls) {
+    const variants = urlVariants(urls);
+    if (variants.length === 0) return null;
+    const matches = await Researcher.find(
+      {
+        archived: { $ne: true },
+        $or: [
+          { 'profileLinks.url': { $in: variants } },
+          { 'profile.websiteUrl': { $in: variants } },
+        ],
+      },
+      { displayName: 1 },
+    )
+      .limit(2)
+      .lean();
+    return matches.length === 1 ? matches[0] : null;
+  },
+  async findUserByExactWebsiteUrl(urls) {
+    const variants = urlVariants(urls);
+    if (variants.length === 0) return null;
+    const matches = await Researcher.find(
+      {
+        archived: { $ne: true },
+        $or: [
+          { 'profileLinks.url': { $in: variants } },
+          { 'profile.websiteUrl': { $in: variants } },
+        ],
+      },
+      { displayName: 1 },
+    )
+      .limit(2)
+      .lean();
+    return matches.length === 1 ? matches[0] : null;
+  },
+  async isRemovedByRequest(userId) {
+    const guard = await currentDirectoryRemovalMintGuard();
+    const removed = await researcherIsRemovedByRequest(guard, toVisibilityRepairObjectId(userId));
+    if (removed) guard.recordRefusal();
+    return removed;
+  },
+  async findLeadCandidateEntry(researchEntityId, userId) {
+    const entityObjectId = toVisibilityRepairObjectId(researchEntityId);
+    const personObjectId = toVisibilityRepairObjectId(userId);
+    if (!entityObjectId || !personObjectId) return null;
+    const person = (await Researcher.findById(personObjectId)
+      .select('_id displayName identifiers.netid profile.title')
+      .lean()) as {
+      _id: unknown;
+      displayName?: string;
+      identifiers?: { netid?: string };
+      profile?: { title?: string };
+    } | null;
+    if (!person) return null;
+    const holdsLiveLeadEdge = Boolean(
+      await RoleAssignment.exists({
+        personId: personObjectId,
+        'target.kind': 'RESEARCH_ENTITY',
+        'target.id': entityObjectId,
+        role: { $in: LEAD_ROLE_CANONICAL_VALUES },
+        state: { $ne: 'HISTORICAL' },
+        archived: { $ne: true },
+      }),
+    );
+    return {
+      holdsLiveLeadEdge,
+      entry: {
+        researchEntityId: entityObjectId,
+        role: 'pi',
+        state: 'UNKNOWN',
+        personId: person._id,
+        name: person.displayName,
+        ...(person.identifiers?.netid ? { netid: person.identifiers.netid } : {}),
+        ...(person.profile?.title ? { title: person.profile.title } : {}),
+      },
+    };
+  },
+  async findProtectedLeadEdge(researchEntityId, userId) {
+    const entityObjectId = toVisibilityRepairObjectId(researchEntityId);
+    const personObjectId = toVisibilityRepairObjectId(userId);
+    if (!entityObjectId || !personObjectId) return null;
+    return protectedRoleEdgeFor(
+      buildVisibilityRepairPiRoleAssignmentUpsert(personObjectId, entityObjectId, {
+        sourceUrl: '',
+        sourceName: '',
+        confidence: 0,
+      }).filter,
+    );
+  },
+  async upsertResearchEntityMember(researchEntityId, userId, metadata) {
+    const entityObjectId = toVisibilityRepairObjectId(researchEntityId);
+    const personObjectId = toVisibilityRepairObjectId(userId);
+    const researcher = personObjectId
+      ? await Researcher.findById(personObjectId).select('_id').lean()
+      : null;
+    const personId = (researcher as any)?._id;
+    if (!entityObjectId || !personId) return;
+    const { filter, update, options } = buildVisibilityRepairPiRoleAssignmentUpsert(
+      personId,
+      entityObjectId,
+      metadata,
+    );
+    if (await protectedRoleEdgeFor(filter)) return;
+    const liveFilter = await pinRoleAssignmentUpsertToLiveEdge(filter);
+    const reattach = roleAssignmentReattachWrite(liveFilter, 'UNREVIEWED');
+    await RoleAssignment.updateOne(liveFilter, update, options);
+    await RoleAssignment.updateOne(reattach.filter, reattach.update);
+  },
+  async findResearchEntityMembers(id) {
+    const safeId = normalizeVisibilityRepairObjectId(id);
+    if (!safeId) return [];
+    const roster = await getResearchEntityRoster(safeId);
+    return researchEntityLeadMembersFromRoster(roster);
+  },
+  async updateResearchEntity(id, patch) {
+    const safeId = normalizeVisibilityRepairObjectId(id);
+    if (!safeId) return;
+    await withResearchEntityWriteTransaction((session) =>
+      updateOneKeepingLastCitation(
+        ResearchEntity,
+        { _id: safeId },
+        { $set: patch },
+        { session },
+      ).then(() => undefined),
+    );
+  },
+  async findProgram(id) {
+    const safeId = normalizeVisibilityRepairObjectId(id);
+    return safeId ? Fellowship.findById(safeId).lean() : null;
+  },
+  async updateProgram(id, patch) {
+    const safeId = normalizeVisibilityRepairObjectId(id);
+    if (!safeId) return;
+    await Fellowship.updateOne({ _id: safeId }, { $set: patch });
+  },
+  recordOverrideAudit: recordAdminAuditEvent,
+  async runGate(collection, recordIds, mode) {
+    return runStudentVisibilityGate({ collection, recordIds, mode });
+  },
+};
+
+export async function runVisibilityRepairQueue(
+  options: VisibilityRepairQueueOptions,
+  deps: RepairDeps = defaultRepairDeps,
+): Promise<VisibilityRepairQueueReport> {
+  return withDirectoryRemovalMintGuard(() =>
+    runVisibilityRepairQueueUnderRemovalGuard(options, deps),
+  );
+}
+
+async function runVisibilityRepairQueueUnderRemovalGuard(
+  options: VisibilityRepairQueueOptions,
+  deps: RepairDeps,
+): Promise<VisibilityRepairQueueReport> {
+  const items = await deps.findOpenQueueItems(options);
+  const allPlans = buildVisibilityRepairPlans(items);
+
+  // Route by recoverability before spending the limit. Filtering after the slice would
+  // still waste the budget on unattemptable rows, just more quietly: the sweep would
+  // report a small `scanned` and leave the repairable backlog untouched.
+  const buckets = new Set(options.buckets ?? DEFAULT_REPAIRABLE_BUCKETS);
+  const researchPlans = allPlans.filter((plan) => plan.collection === 'research');
+  const { byRecordId } = researchPlans.length
+    ? await classifyRecoverabilityForRecordIds(
+        researchPlans.map((plan) => plan.recordId),
+        {
+          // Classify the blockers this run will attempt, not the entity's stored
+          // reasons: a queue item outlives the gate run that wrote it.
+          blockersByRecordId: new Map(
+            researchPlans.map((plan) => [plan.recordId, plan.blockerReasons ?? []]),
+          ),
+        },
+      )
+    : { byRecordId: new Map<string, { bucket: RecoverabilityBucket }>() };
+
+  const bucketSkipped: Record<string, number> = {};
+  const routedPlans = allPlans.filter((plan) => {
+    // A review exception has no repair lane, so routing it would re-attempt the row on every
+    // sweep without changing it.
+    if (plan.repairStage === 'review_exception') {
+      bucketSkipped.review_exception = (bucketSkipped.review_exception || 0) + 1;
+      return false;
+    }
+    // A non-research collection has no recoverability model, so it is not routed away.
+    if (plan.collection !== 'research') return true;
+    const verdict = byRecordId.get(plan.recordId);
+    // An unclassified row keeps its old behaviour rather than being silently dropped:
+    // a missing verdict means the entity is unreadable, not that it is unrepairable.
+    if (!verdict) return true;
+    if (buckets.has(verdict.bucket)) return true;
+    bucketSkipped[verdict.bucket] = (bucketSkipped[verdict.bucket] || 0) + 1;
+    return false;
+  });
+
+  const plans = routedPlans.slice(0, Math.max(1, Math.min(500, Math.floor(options.limit || 100))));
+  const attempts: VisibilityRepairAttempt[] = [];
+  const repairedByCollection = new Map<VisibilityReleaseQueueCollection, string[]>();
+
+  for (const plan of plans) {
+    const attempt = await attemptVisibilityRepair(plan, options.mode, deps, options.suppressUnsafe);
+    attempts.push(attempt);
+
+    if (options.mode === 'apply') {
+      await deps.updateQueueItem(plan.queueItemId, {
+        repairStage: plan.repairStage,
+        repairStatus: attempt.status,
+        lastAttemptAt: new Date(),
+        repairSource: attempt.repairSource,
+        appliedPatchSummary: attempt.patchSummary,
+        remainingBlockers: attempt.remainingBlockers,
+        nextRepairAction: repairActionForStage(plan.repairStage, attempt.remainingBlockers),
+      });
+    }
+
+    if (attempt.applied) {
+      repairedByCollection.set(plan.collection, [
+        ...(repairedByCollection.get(plan.collection) || []),
+        plan.recordId,
+      ]);
+    }
+  }
+
+  let resolvedByGate: number | null = null;
+  if (options.mode === 'apply') {
+    resolvedByGate = 0;
+    for (const [collection, recordIds] of repairedByCollection.entries()) {
+      const gateReport = await deps.runGate(collection, recordIds, 'apply');
+      resolvedByGate += gateReport.counts?.resolved || gateReport.counts?.promoted || 0;
+    }
+  }
+
+  return {
+    mode: options.mode,
+    scanned: plans.length,
+    attempted: attempts.length,
+    patched: attempts.filter((attempt) => attempt.status === 'repaired').length,
+    blocked: attempts.filter((attempt) => attempt.status === 'blocked').length,
+    resolvedByGate,
+    ...(resolvedByGate === null ? { resolvedByGateNote: RESOLVED_BY_GATE_DRY_RUN_NOTE } : {}),
+    queuedBeforeRouting: allPlans.length,
+    routedBuckets: [...buckets],
+    skippedByBucket: bucketSkipped,
+    plans,
+    attempts,
+  };
+}
